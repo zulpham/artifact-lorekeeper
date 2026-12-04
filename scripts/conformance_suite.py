@@ -193,15 +193,15 @@ def run_replay_determinism(home: Path, command: str, runs: int, r: Report):
     outputs=[]
     source=home.resolve()
     for i in range(runs):
-        with tempfile.TemporaryDirectory(prefix="our-library-replay-") as td:
+        with tempfile.TemporaryDirectory(prefix="artifact-lorekeeper-replay-") as td:
             dst=Path(td)/"home"; shutil.copytree(source,dst)
-            env=os.environ.copy(); env["OUR_LIBRARY_HOME"]=str(dst)
+            env=os.environ.copy(); env["ARTIFACT_LOREKEEPER_HOME"]=str(dst)
             cp=subprocess.run(shlex.split(command),cwd=dst,env=env,stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True)
             r.check(cp.returncode==0,"critical","REP001",f"replay command failed on run {i+1}: {cp.stderr[-500:]}")
             snap={}
             for rel in ("catalog.jsonl","malformed_lines.jsonl"):
                 p=dst/rel; snap[rel]=sha256_file(p) if p.exists() else None
-            for card in sorted(dst.glob("**/.our-library/card.json")):snap[str(card.relative_to(dst))]=sha256_file(card)
+            for card in sorted(dst.glob("**/.artifact-lorekeeper/card.json")):snap[str(card.relative_to(dst))]=sha256_file(card)
             outputs.append(snap)
     if outputs:r.check(all(x==outputs[0] for x in outputs[1:]),"critical","REP002","replay outputs are not byte-deterministic")
 
@@ -209,7 +209,7 @@ def main():
     ap=argparse.ArgumentParser(description="Artifact Lorekeeper conformance suite")
     ap.add_argument("--skill-root",type=Path,default=Path(__file__).resolve().parents[1])
     ap.add_argument("--library-home",type=Path)
-    ap.add_argument("--replay-command",help="reference rebuild command, executed with OUR_LIBRARY_HOME set")
+    ap.add_argument("--replay-command",help="reference rebuild command, executed with ARTIFACT_LOREKEEPER_HOME set")
     ap.add_argument("--replay-runs",type=int,default=5)
     ap.add_argument("--json",action="store_true")
     a=ap.parse_args(); r=Report(); validate_spec(a.skill_root,r)

@@ -40,14 +40,14 @@ Before unattended lifecycle execution, run:
 
 ```bash
 python3 scripts/conformance_suite.py
-python3 scripts/conformance_suite.py --library-home "$OUR_LIBRARY_HOME"
+python3 scripts/conformance_suite.py --library-home "$ARTIFACT_LOREKEEPER_HOME"
 ```
 
 For deterministic replay testing:
 
 ```bash
 python3 scripts/conformance_suite.py \
-  --library-home "$OUR_LIBRARY_HOME" \
+  --library-home "$ARTIFACT_LOREKEEPER_HOME" \
   --replay-command "python3 /path/to/rebuild.py" \
   --replay-runs 100
 ```
@@ -60,4 +60,4 @@ Add a host-specific file only when the host officially recognizes the exact file
 
 ## Compatibility identifiers retained
 
-The product name is Artifact Lorekeeper. Existing protocol identifiers `$OUR_LIBRARY_HOME` and `.our-library/` remain unchanged to avoid a destructive storage migration.
+The product name is Artifact Lorekeeper, and its protocol identifiers follow the name: `$ARTIFACT_LOREKEEPER_HOME` and `.artifact-lorekeeper/`.

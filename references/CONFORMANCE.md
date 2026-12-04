@@ -9,14 +9,14 @@ python3 scripts/conformance_suite.py
 Audit a live library home:
 
 ```bash
-python3 scripts/conformance_suite.py --library-home "$OUR_LIBRARY_HOME"
+python3 scripts/conformance_suite.py --library-home "$ARTIFACT_LOREKEEPER_HOME"
 ```
 
 Test byte-deterministic replay with a reference implementation:
 
 ```bash
 python3 scripts/conformance_suite.py \
-  --library-home "$OUR_LIBRARY_HOME" \
+  --library-home "$ARTIFACT_LOREKEEPER_HOME" \
   --replay-command "python3 /path/to/rebuild.py" \
   --replay-runs 100
 ```
@@ -24,7 +24,7 @@ python3 scripts/conformance_suite.py \
 Machine-readable results:
 
 ```bash
-python3 scripts/conformance_suite.py --library-home "$OUR_LIBRARY_HOME" --json
+python3 scripts/conformance_suite.py --library-home "$ARTIFACT_LOREKEEPER_HOME" --json
 ```
 
 Exit codes: `0` pass, `1` warnings only, `2` high or critical failure.

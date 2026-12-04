@@ -36,9 +36,9 @@ python3 scripts/conformance_suite.py
 For a configured library:
 
 ```bash
-python3 scripts/conformance_suite.py --library-home "$OUR_LIBRARY_HOME"
+python3 scripts/conformance_suite.py --library-home "$ARTIFACT_LOREKEEPER_HOME"
 ```
 
 ## Stable protocol identifiers
 
-The product name is Artifact Lorekeeper. `$OUR_LIBRARY_HOME` and `.our-library/` remain unchanged for backward compatibility with existing journals, policies, project shards, and tooling.
+The product name is Artifact Lorekeeper, and its protocol identifiers follow the name: `$ARTIFACT_LOREKEEPER_HOME` and `.artifact-lorekeeper/`.
