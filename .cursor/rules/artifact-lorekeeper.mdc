@@ -1,0 +1,5 @@
+---
+alwaysApply: true
+---
+
+Read `SKILL.md` before performing any operation in its trigger scope. `SKILL.md` is the sole normative Artifact Lorekeeper specification. If a required runtime capability is unavailable, report `blocked`.
