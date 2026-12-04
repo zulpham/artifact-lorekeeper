@@ -243,6 +243,17 @@ See [`references/CONFORMANCE.md`](references/CONFORMANCE.md) for full usage and 
 
 ---
 
+## Measured results
+
+Recorded 2026-12-05, from the published artifact at the commit current on that date. Every number below states what was actually measured and what it does not cover.
+
+- **Packaged conformance runner:** `python3 scripts/conformance_suite.py` → **40 checks, 0 findings** (exit code 0), reproduced identically on three separate runs. Anyone can re-run this against the shipped files.
+- **Modular conformance suite:** a separate, larger test suite (JSON schemas, a dependency-free validator, a reference implementation, and five test modules) passes **48 of 48 tests**: 17 schema validation, 12 replay determinism, 5 concurrency, 7 crash injection, 7 shared-archive properties. Scope, stated plainly: these 48 tests exercise a reference implementation built to the specification; they are not a test of this repository's files byte for byte.
+
+No universal percentage claims are made. Retrieval and foreign-agent compliance measurements exist for this design, but they were earned against a pre-publication build of the specification, so they are not claimed for this published artifact until they are re-measured against it.
+
+---
+
 ## Output modes
 
 Artifact Lorekeeper uses two output forms.
