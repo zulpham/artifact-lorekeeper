@@ -1,0 +1,985 @@
+"""Reference implementation of the artifact-lorekeeper SKILL.md v9 core mechanics.
+
+Python standard library only. This is a test harness for the frozen
+specification, not a product: git shard protection, bounded scans, and
+output-contract formatting are out of scope; the journal/lock/rebuild/
+dry-run/transition machinery is implemented faithfully.
+"""
+
+import base64
+import hashlib
+import json
+import os
+import random
+import re
+import shutil
+import socket
+import string
+import sys
+import tarfile
+import time
+import zipfile
+from datetime import datetime, timedelta, timezone
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from schemas import validate as V  # noqa: E402
+
+EVENT_TYPES = [
+    "initialize", "policy_approve", "create", "update", "access",
+    "checksum_backfill", "refs_update", "project_register",
+    "project_feature_upsert", "project_card_update", "project_close",
+    "transition_prepare", "transition_commit", "transition_source_removed",
+    "transition_fail", "remote_verify", "reheat", "pin", "unpin",
+    "audit_suspect", "suspect_clear", "supersede", "intake_backlog",
+    "tombstone", "operation_fail", "checkpoint",
+]
+EVENT_TYPE_SET = set(EVENT_TYPES)
+STATE_DEFINING = {
+    "create", "update", "reheat", "checksum_backfill", "transition_commit",
+    "suspect_clear", "pin", "unpin",
+}
+ACTIVITY_TYPES = {"create", "update", "access", "reheat"}
+SUPPORTED_SCHEMA_VERSIONS = {1}
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
+TIERS = ["Hot", "Warm", "Cold", "Frozen"]
+
+
+class BlockedError(Exception):
+    """Operation blocked by a spec gate (lock held, not ACTIVE, fail-closed)."""
+
+
+class LeaseError(BlockedError):
+    """Entity already has an unpaired transition_prepare."""
+
+
+class StaleError(BlockedError):
+    """Frozen expectations no longer match reality."""
+
+
+def sha256_bytes(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def iso(dt):
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def iso_compact(dt):
+    return dt.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+
+
+def parse_iso(s):
+    return datetime.strptime(s, "%Y-%m-%dT%H:%M:%SZ").replace(
+        tzinfo=timezone.utc)
+
+
+def dump_compact(obj):
+    return json.dumps(obj, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False)
+
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def atomic_write(path, data_bytes):
+    tmp = f"{path}.tmp.{os.getpid()}.{random.randrange(1 << 30):x}"
+    with open(tmp, "wb") as fh:
+        fh.write(data_bytes)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.rename(tmp, path)
+    fsync_dir(os.path.dirname(path) or ".")
+
+
+def boot_id():
+    try:
+        with open("/proc/sys/kernel/random/boot_id") as fh:
+            return fh.read().strip()
+    except OSError:
+        return None
+
+
+def process_start_id(pid):
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as fh:
+            data = fh.read().decode("utf-8", "replace")
+        # field 22 (starttime); comm may contain spaces/parens, split after ')'
+        rest = data.rsplit(")", 1)[1].split()
+        return rest[19]  # field 22 overall => index 19 after comm+state
+    except (OSError, IndexError):
+        return None
+
+
+def pid_alive(pid):
+    """Return 'alive', 'dead', or 'eperm' (EPERM counts as alive)."""
+    try:
+        os.kill(pid, 0)
+        return "alive"
+    except PermissionError:
+        return "eperm"
+    except ProcessLookupError:
+        return "dead"
+    except OSError:
+        return "dead"
+
+
+class LibraryLock:
+    """The .lock directory protocol from SKILL.md 'Concurrency'."""
+
+    def __init__(self, home, author, rng):
+        self.home = home
+        self.author = author
+        self.rng = rng
+        self.lockdir = os.path.join(home, ".lock")
+        self.lock_id = None
+        self._dir_fd = None
+        self._dir_ino = None
+
+    def _owner_record(self):
+        return {
+            "lock_id": self.lock_id,
+            "pid": os.getpid(),
+            "process_start_id": process_start_id(os.getpid()),
+            "hostname": socket.gethostname(),
+            "boot_id": boot_id(),
+            "author": self.author,
+            "acquired_utc": iso(datetime.now(timezone.utc)),
+        }
+
+    def _publish_owner(self):
+        """Write owner.json through the fd of the directory our mkdir
+        created, so a racing reclaimer's rename cannot redirect the
+        publication into a different directory."""
+        rec = self._owner_record()
+        tmp_name = f"owner.json.tmp.{self.lock_id[:16]}"
+        fd = os.open(tmp_name, os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+                     dir_fd=self._dir_fd)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(dump_compact(rec))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.rename(tmp_name, "owner.json", src_dir_fd=self._dir_fd,
+                  dst_dir_fd=self._dir_fd)
+        os.fsync(self._dir_fd)
+
+    def _verify_held(self):
+        """Believe we hold the lock only if the directory AT the lock path
+        is the very directory we created (inode match) and its owner
+        record carries our lock_id."""
+        try:
+            st = os.stat(self.lockdir)
+        except OSError:
+            return False
+        if st.st_ino != self._dir_ino:
+            return False
+        owner = self._read_owner()
+        return isinstance(owner, dict) \
+            and owner.get("lock_id") == self.lock_id
+
+    def _read_owner(self):
+        try:
+            with open(os.path.join(self.lockdir, "owner.json"), "rb") as fh:
+                return json.loads(fh.read().decode("utf-8"))
+        except (OSError, ValueError):
+            return None
+
+    def _current_lock_id(self):
+        owner = self._read_owner()
+        return owner.get("lock_id") if isinstance(owner, dict) else None
+
+    def _reclaim(self, expected_lock_id, expected_ino):
+        """Rename .lock to a unique quarantine and delete it — but only if
+        the directory at the path is still the exact directory that was
+        classified dead (inode match, re-stated immediately before the
+        rename) and the renamed directory still carries the classified
+        owner (lock_id match). If a fresh lock was renamed by mistake,
+        restore it and report failure so the caller retries instead of
+        stealing it."""
+        if expected_ino is not None:
+            try:
+                if os.stat(self.lockdir).st_ino != expected_ino:
+                    return False  # not the directory we classified
+            except OSError:
+                return False
+        quarantine = os.path.join(
+            self.home,
+            f".lock.reclaim.{os.getpid()}.{self.rng.randrange(1 << 30):x}")
+        try:
+            os.rename(self.lockdir, quarantine)
+        except FileNotFoundError:
+            return False  # a racing reclaimer got there first
+        except OSError:
+            return False
+        qowner = None
+        qowner_path = os.path.join(quarantine, "owner.json")
+        if os.path.exists(qowner_path):
+            try:
+                with open(qowner_path, "rb") as fh:
+                    qowner = json.loads(fh.read().decode("utf-8"))
+            except (OSError, ValueError):
+                qowner = None
+        q_lock_id = qowner.get("lock_id") if isinstance(qowner, dict) \
+            else None
+        if q_lock_id != expected_lock_id:
+            # We renamed someone else's fresh lock: put it back.
+            if not os.path.exists(self.lockdir):
+                os.rename(quarantine, self.lockdir)
+            return False
+        shutil.rmtree(quarantine, ignore_errors=True)
+        return True
+
+    def _owner_state(self):
+        """Classify an existing .lock. Returns (state, lock_id, ino) where
+        state is 'alive', 'dead', 'missing', or 'blocked', and lock_id/ino
+        identify the exact owner record and directory that were
+        classified — captured together so a reclaimer can verify it is
+        acting on the lock it classified, not a fresh one."""
+        try:
+            ino = os.stat(self.lockdir).st_ino
+        except OSError:
+            return "dead", None, None
+        owner_path = os.path.join(self.lockdir, "owner.json")
+        if not os.path.exists(owner_path):
+            try:
+                age = time.time() - os.stat(self.lockdir).st_mtime
+            except OSError:
+                return "dead", None, ino
+            return ("dead", None, ino) if age > 5 else ("missing", None, ino)
+        if not os.path.exists(self.lockdir):
+            return "dead", None, ino
+        owner = self._read_owner()
+        if not isinstance(owner, dict):
+            return "blocked", None, ino
+        for field in ("lock_id", "pid", "hostname", "acquired_utc"):
+            if owner.get(field) is None:
+                return "blocked", None, ino
+        lock_id = owner["lock_id"]
+        if owner["hostname"] != socket.gethostname():
+            return "blocked", lock_id, ino  # foreign: never reclaim
+        ob, pb = owner.get("boot_id"), boot_id()
+        if ob is not None and pb is not None and ob != pb:
+            return "dead", lock_id, ino  # owner is from a previous boot
+        state = pid_alive(owner["pid"])
+        if state in ("alive", "eperm"):
+            osid = owner.get("process_start_id")
+            psid = process_start_id(owner["pid"]) if state == "alive" else None
+            if osid is not None and psid is not None and osid != psid:
+                return "dead", lock_id, ino  # pid recycled
+            return "alive", lock_id, ino
+        return "dead", lock_id, ino
+
+    def acquire(self, timeout=10.0):
+        deadline = time.time() + timeout
+        reclaimed = False
+        while True:
+            self.lock_id = f"{self.rng.getrandbits(128):032x}"
+            try:
+                os.mkdir(self.lockdir)
+            except FileExistsError:
+                state, classified_id, classified_ino = self._owner_state()
+                if state == "dead" and not reclaimed:
+                    # Freshness guard: re-read the owner at the path NOW.
+                    # If the lock_id no longer equals the one classified
+                    # dead, the stale lock is already gone and a fresh
+                    # lock stands in its place — abort the reclaim and
+                    # classify afresh instead of renaming a live lock.
+                    current = self._read_owner()
+                    current_id = current.get("lock_id") \
+                        if isinstance(current, dict) else None
+                    if current_id != classified_id:
+                        continue
+                    if self._reclaim(classified_id, classified_ino):
+                        reclaimed = True
+                    continue
+                if state == "blocked":
+                    raise BlockedError(
+                        "lock owner record malformed/foreign; not reclaiming")
+                if time.time() > deadline:
+                    raise BlockedError("library lock held by a live owner")
+                time.sleep(0.02)
+                continue
+            # We created the directory: pin it by fd/inode, publish the
+            # owner record through the fd, then verify by path that the
+            # lock at the path is still ours before believing we hold it.
+            self._dir_fd = os.open(self.lockdir, os.O_RDONLY)
+            self._dir_ino = os.fstat(self._dir_fd).st_ino
+            try:
+                self._publish_owner()
+            except OSError:
+                os.close(self._dir_fd)
+                self._dir_fd = None
+                if time.time() > deadline:
+                    raise BlockedError("library lock acquisition raced out")
+                time.sleep(0.02)
+                continue
+            if self._verify_held():
+                return self
+            os.close(self._dir_fd)
+            self._dir_fd = None
+            if time.time() > deadline:
+                raise BlockedError("library lock acquisition raced out")
+            time.sleep(0.02)
+
+    def release(self):
+        if not self._verify_held():
+            raise BlockedError("cannot release a lock we do not own")
+        shutil.rmtree(self.lockdir)
+        if self._dir_fd is not None:
+            os.close(self._dir_fd)
+            self._dir_fd = None
+        self.lock_id = None
+
+    def __enter__(self):
+        return self.acquire()
+
+    def __exit__(self, *exc):
+        self.release()
+        return False
+
+
+DEFAULT_POLICY = {
+    "schema_version": 1,
+    "status": "INACTIVE",
+    "managed_zone": None,
+    "max_event_bytes": 65536,
+    "hash_cap_bytes": 104857600,
+    "streaming_hash_max_seconds": 60,
+    "dry_run_ttl_seconds": 86400,
+    "hot_days": 30,
+    "warm_days": 90,
+    "cold_days": 365,
+    "wave": {"min_recent_days": 30, "min_recent_count": 50,
+             "max_per_wave": 200},
+    "scan_limits": {"max_depth": 8, "max_files": 2000,
+                    "max_bytes": 52428800, "max_seconds": 30},
+    "scan_exclusions": [".git", "node_modules", "dist", "build", ".venv",
+                        "vendor", "target", "__pycache__"],
+    "archive_limits": {"max_members": 1000,
+                       "max_expanded_bytes": 1073741824,
+                       "max_compression_ratio": 100,
+                       "max_extract_seconds": 30},
+    "cold_format": {"tool": "tar+xz", "level": 6},
+    "frozen_remote": {"enabled": False, "target": None,
+                      "supports_checksum_verify": False},
+    "deletion_enabled": False,
+}
+
+
+def default_record(entity_id):
+    return {
+        "entity_id": entity_id, "kind": "artifact", "path_or_root": "",
+        "tier": "Hot", "temperature_inferred": False,
+        "last_activity_ts": None, "pinned": False, "trust_state": "ok",
+        "hash_status": "legacy_unverified", "sha256": None, "size": None,
+        "summary": None, "summary_evidence": None, "refs": [],
+        "archive_path": None, "archive_member": None, "deleted": False,
+        "source_removed": False, "last_event_id": None, "author": None,
+        "updated_ts": None, "name": None, "git_protected": None,
+        "scan_permission": None, "stack": [], "features": [],
+    }
+
+
+class Library:
+    def __init__(self, home, author="test-agent", seed=1234):
+        self.home = os.path.abspath(home)
+        self.author = author
+        self.rng = random.Random(seed)
+        self.journal_path = os.path.join(self.home, "journal.jsonl")
+        self.catalog_path = os.path.join(self.home, "catalog.jsonl")
+        self.malformed_path = os.path.join(self.home, "malformed_lines.jsonl")
+        self.policy_path = os.path.join(self.home, "policy.json")
+        self._event_ids = None
+        self._incomplete = False
+        self._last_replay = None
+
+    # ---------- setup ----------
+
+    def lock(self):
+        return LibraryLock(self.home, self.author, self.rng)
+
+    def initialize(self, managed_zone):
+        for sub in ("sidecars", "warm", "cold", "dry-runs", "reports",
+                    "backups"):
+            os.makedirs(os.path.join(self.home, sub), exist_ok=True)
+        for path in (self.journal_path, self.catalog_path,
+                     self.malformed_path):
+            if not os.path.exists(path):
+                open(path, "wb").close()
+        policy = dict(DEFAULT_POLICY)
+        policy["managed_zone"] = managed_zone
+        atomic_write(self.policy_path,
+                     (json.dumps(policy, indent=1, sort_keys=True) + "\n")
+                     .encode("utf-8"))
+        with self.lock():
+            self._append_unlocked(
+                "initialize", "sys_journal",
+                {"home": self.home, "managed_zone_proposed": managed_zone})
+            self.rebuild()
+
+    def policy(self):
+        with open(self.policy_path, "rb") as fh:
+            return json.loads(fh.read().decode("utf-8"))
+
+    def policy_sha256(self):
+        return sha256_file(self.policy_path)
+
+    def approve_policy(self, approved_by="user"):
+        policy = self.policy()
+        policy["status"] = "ACTIVE"
+        atomic_write(self.policy_path,
+                     (json.dumps(policy, indent=1, sort_keys=True) + "\n")
+                     .encode("utf-8"))
+        with self.lock():
+            self._append_unlocked(
+                "policy_approve", "sys_policy",
+                {"policy_sha256": self.policy_sha256(),
+                 "managed_zone": policy["managed_zone"],
+                 "approved_by": approved_by})
+            self.rebuild()
+
+    def is_active(self):
+        try:
+            return self.policy().get("status") == "ACTIVE"
+        except (OSError, ValueError):
+            return False
+
+    # ---------- journal append ----------
+
+    def _new_event_id(self, dt):
+        return f"{iso_compact(dt)}-{self.rng.getrandbits(128):032x}"
+
+    def _load_event_ids(self):
+        ids = set()
+        if os.path.exists(self.journal_path):
+            with open(self.journal_path, "rb") as fh:
+                for raw in fh:
+                    try:
+                        obj = json.loads(raw.decode("utf-8"))
+                        if isinstance(obj, dict) and "event_id" in obj:
+                            ids.add(obj["event_id"])
+                    except (ValueError, UnicodeDecodeError):
+                        continue
+        return ids
+
+    def append_event(self, event_type, entity_id, payload, evidence="read",
+                     ts=None):
+        with self.lock():
+            return self._append_unlocked(event_type, entity_id, payload,
+                                         evidence, ts)
+
+    def _append_unlocked(self, event_type, entity_id, payload,
+                         evidence="read", ts=None):
+        if self._incomplete:
+            raise BlockedError("catalog incomplete_unsupported_schema; "
+                               "mutation blocked")
+        if self._event_ids is None:
+            self._event_ids = self._load_event_ids()
+        dt = ts or datetime.now(timezone.utc)
+        event_id = self._new_event_id(dt)
+        event = {
+            "schema_version": 1,
+            "event_id": event_id,
+            "ts": iso(dt),
+            "event_type": event_type,
+            "entity_id": entity_id,
+            "author": self.author,
+            "evidence": evidence,
+            "payload": payload,
+        }
+        line = dump_compact(event)
+        max_bytes = self.policy()["max_event_bytes"]
+        if len(line.encode("utf-8")) + 1 > max_bytes:
+            payload_bytes = dump_compact(payload).encode("utf-8")
+            rel = f"sidecars/{event_id}.json"
+            atomic_write(os.path.join(self.home, rel), payload_bytes)
+            event["payload"] = {"sidecar": {
+                "rel_path": rel, "sha256": sha256_bytes(payload_bytes)}}
+            line = dump_compact(event)
+            if len(line.encode("utf-8")) + 1 > max_bytes:
+                raise BlockedError("event too large even with sidecar")
+        errors = V.validate_event(event)
+        if errors:
+            raise ValueError(f"event failed schema validation: {errors}")
+        if event_id in self._event_ids:
+            raise ValueError(f"duplicate event_id {event_id}")
+        data = (line + "\n").encode("utf-8")
+        fd = os.open(self.journal_path, os.O_WRONLY | os.O_APPEND)
+        try:
+            offset = os.lseek(fd, 0, os.SEEK_END)
+            written = 0
+            while written < len(data):
+                n = os.write(fd, data[written:])
+                if n == 0:
+                    raise OSError("short write on journal append")
+                written += n
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        with open(self.journal_path, "rb") as fh:
+            fh.seek(offset)
+            back = fh.read(len(data))
+        if json.loads(back.decode("utf-8"))["event_id"] != event_id:
+            raise OSError("journal read-back verification failed")
+        self._event_ids.add(event_id)
+        return event
+
+    # ---------- replay / rebuild ----------
+
+    def _read_journal_lines(self):
+        if not os.path.exists(self.journal_path):
+            return []
+        with open(self.journal_path, "rb") as fh:
+            content = fh.read()
+        if not content:
+            return []
+        lines = content.split(b"\n")
+        if lines and lines[-1] == b"":
+            lines.pop()
+        return lines
+
+    def _resolve_sidecar(self, payload):
+        """Return (resolved_payload, error_reason)."""
+        ref = payload.get("sidecar")
+        if not isinstance(ref, dict):
+            return None, "sidecar_malformed"
+        path = os.path.join(self.home, ref.get("rel_path", ""))
+        if not os.path.exists(path):
+            return None, "sidecar_missing"
+        with open(path, "rb") as fh:
+            data = fh.read()
+        if sha256_bytes(data) != ref.get("sha256"):
+            return None, "sidecar_checksum_mismatch"
+        try:
+            return json.loads(data.decode("utf-8")), None
+        except (ValueError, UnicodeDecodeError):
+            return None, "sidecar_unparseable"
+
+    def replay(self, now=None):
+        """Pure replay. Returns a state dict; never writes anything."""
+        now = now or datetime.now(timezone.utc)
+        raw_lines = self._read_journal_lines()
+        parsed = []  # (line_no, raw, obj_or_None, parse_error_bool)
+        for idx, raw in enumerate(raw_lines, start=1):
+            try:
+                obj = json.loads(raw.decode("utf-8"))
+                if not isinstance(obj, dict):
+                    obj, bad = None, True
+                else:
+                    bad = False
+            except (ValueError, UnicodeDecodeError):
+                obj, bad = None, True
+            parsed.append((idx, raw, obj, bad))
+
+        # First unsupported line (fail-closed), scanning the whole journal.
+        unsupported_at = None
+        for idx, raw, obj, bad in parsed:
+            if bad or obj is None:
+                continue
+            if obj.get("schema_version") not in SUPPORTED_SCHEMA_VERSIONS:
+                unsupported_at = idx
+                break
+            if obj.get("event_type") not in EVENT_TYPE_SET:
+                unsupported_at = idx
+                break
+
+        # Checkpoint: last valid checkpoint event; trusted only if the
+        # support scan of lines 1..up_to_line_number is clean and the
+        # snapshot file exists with a matching checksum.
+        start_records = {}
+        start_line = 0
+        checkpoint_used = False
+        candidates = [p for p in parsed
+                      if p[2] and p[2].get("event_type") == "checkpoint"]
+        if candidates:
+            idx, raw, obj, bad = candidates[-1]
+            pay = obj.get("payload") or {}
+            up_to = pay.get("up_to_line_number") or 0
+            snap_rel = pay.get("snapshot_path") or ""
+            snap_path = os.path.join(self.home, snap_rel)
+            clean = all(
+                (p[2] is None) or (
+                    p[2].get("schema_version") in SUPPORTED_SCHEMA_VERSIONS
+                    and p[2].get("event_type") in EVENT_TYPE_SET)
+                for p in parsed if p[0] <= up_to)
+            if (clean and up_to <= len(parsed)
+                    and (unsupported_at is None or unsupported_at > up_to)
+                    and os.path.exists(snap_path)
+                    and sha256_file(snap_path) == pay.get("catalog_sha256")):
+                try:
+                    with open(snap_path, "rb") as fh:
+                        snap = json.loads(fh.read().decode("utf-8"))
+                    start_records = {eid: dict(rec) for eid, rec
+                                     in snap["records"].items()}
+                    start_line = up_to
+                    checkpoint_used = True
+                except (ValueError, KeyError, UnicodeDecodeError):
+                    start_records, start_line = {}, 0
+
+        state = {
+            "records": start_records,
+            "malformed": [],
+            "incomplete": False,
+            "unsupported_at": None,
+            "checkpoint_used": checkpoint_used,
+            "evaluated": {},       # entity_id -> latest state-defining event
+            "activity": {},        # entity_id -> max activity ts (str)
+            "pending_prepares": {},  # (dry_run_id, entity_id) -> prepare ev
+            "remote_verified": {},   # dry_run_id -> remote_verify payload
+            "commits": {},           # dry_run_id -> commit event
+        }
+        records = state["records"]
+        for eid, rec in records.items():
+            state["evaluated"][eid] = rec.get("_evaluated")
+            state["activity"][eid] = rec.get("_activity_max")
+
+        # Unparseable lines at or before a trusted checkpoint still belong
+        # in the derived malformed report (it covers the whole journal).
+        if start_line:
+            for idx, raw, obj, bad in parsed:
+                if idx <= start_line and bad:
+                    state["malformed"].append({
+                        "journal_line_number": idx,
+                        "raw_sha256": sha256_bytes(raw),
+                        "reason": "unparseable",
+                        "raw_base64": base64.b64encode(raw).decode("ascii"),
+                    })
+        # Supersede pre-pass over the events we will apply.
+        events = []
+        for idx, raw, obj, bad in parsed:
+            if idx <= start_line:
+                continue
+            if unsupported_at is not None and idx >= unsupported_at:
+                break
+            if bad or obj is None:
+                state["malformed"].append({
+                    "journal_line_number": idx,
+                    "raw_sha256": sha256_bytes(raw),
+                    "reason": "unparseable",
+                    "raw_base64": base64.b64encode(raw).decode("ascii"),
+                })
+                continue
+            events.append((idx, raw, obj))
+
+        known_ids = {}
+        for idx, raw, obj, bad in parsed:
+            if obj is not None and "event_id" in obj:
+                known_ids[obj["event_id"]] = obj
+        corrections = {}
+        superseded_once = set()
+        for idx, raw, obj in events:
+            if obj["event_type"] != "supersede":
+                continue
+            pay = obj.get("payload") or {}
+            target = pay.get("supersedes_event_id")
+            ent = obj["entity_id"]
+            if target not in known_ids:
+                rec = records.setdefault(ent, default_record(ent))
+                rec["trust_state"] = "suspect"  # dangling pointer
+            elif target in superseded_once:
+                rec = records.setdefault(ent, default_record(ent))
+                rec["trust_state"] = "suspect"  # supersession fork
+            else:
+                superseded_once.add(target)
+                corrections[target] = pay.get("corrected_payload")
+
+        for idx, raw, obj in events:
+            etype = obj["event_type"]
+            ent = obj["entity_id"]
+            payload = dict(obj.get("payload") or {})
+            if "sidecar" in payload and set(payload) == {"sidecar"}:
+                resolved, err = self._resolve_sidecar(payload)
+                if err:
+                    state["malformed"].append({
+                        "journal_line_number": idx,
+                        "raw_sha256": sha256_bytes(raw),
+                        "reason": err,
+                        "raw_base64": base64.b64encode(raw).decode("ascii"),
+                    })
+                    rec = records.setdefault(ent, default_record(ent))
+                    rec["trust_state"] = "suspect"
+                    continue
+                payload = resolved
+            effective = obj
+            if obj["event_id"] in corrections:
+                effective = dict(obj)
+                effective["payload"] = corrections[obj["event_id"]]
+                payload = dict(corrections[obj["event_id"]])
+            errors = V.validate_event({**effective, "payload": payload})
+            if errors:
+                state["malformed"].append({
+                    "journal_line_number": idx,
+                    "raw_sha256": sha256_bytes(raw),
+                    "reason": "schema_violation",
+                    "raw_base64": base64.b64encode(raw).decode("ascii"),
+                })
+                continue
+            self._apply(state, obj, payload)
+        if unsupported_at is not None:
+            state["incomplete"] = True
+            state["unsupported_at"] = unsupported_at
+        self._finalize_temperatures(state, now)
+        self._last_replay = state
+        return state
+
+    def _apply(self, state, obj, payload):
+        records = state["records"]
+        etype = obj["event_type"]
+        ent = obj["entity_id"]
+        ts = obj["ts"]
+        if etype in STATE_DEFINING and ent not in ("sys_policy", "sys_journal"):
+            state["evaluated"][ent] = obj["event_id"]
+        if etype in ACTIVITY_TYPES and ent not in ("sys_policy", "sys_journal"):
+            cur = state["activity"].get(ent)
+            if cur is None or ts > cur:
+                state["activity"][ent] = ts
+        if etype == "remote_verify":
+            state["remote_verified"][payload["archive_path"]] = payload
+        if ent in ("sys_policy", "sys_journal") and etype not in (
+                "transition_prepare", "transition_commit",
+                "transition_source_removed", "transition_fail",
+                "remote_verify"):
+            return
+        rec = records.setdefault(ent, default_record(ent))
+        rec["last_event_id"] = obj["event_id"]
+        rec["author"] = obj["author"]
+        rec["updated_ts"] = ts
+        if etype == "create":
+            rec.update({
+                "path_or_root": payload["path"], "size": payload["size"],
+                "sha256": payload["sha256"],
+                "hash_status": payload["hash_status"],
+                "summary": payload["summary"],
+                "summary_evidence": payload["summary_evidence"],
+                "refs": list(payload["refs"]),
+            })
+            rec["_legacy"] = bool(payload["legacy"])
+        elif etype == "update":
+            if payload.get("new_path"):
+                rec["path_or_root"] = payload["new_path"]
+            elif payload.get("path"):
+                rec["path_or_root"] = payload["path"]
+            rec["size"] = payload["size"]
+            rec["sha256"] = payload["sha256"]
+            rec["hash_status"] = payload["hash_status"]
+            if "summary" in payload:
+                rec["summary"] = payload["summary"]
+            if "summary_evidence" in payload:
+                rec["summary_evidence"] = payload["summary_evidence"]
+        elif etype == "checksum_backfill":
+            rec["sha256"] = payload["sha256"]
+            rec["size"] = payload["size"]
+            rec["hash_status"] = payload["result"]
+        elif etype == "refs_update":
+            refs = [r for r in rec["refs"] if r not in payload["remove"]]
+            for r in payload["add"]:
+                if r not in refs:
+                    refs.append(r)
+            rec["refs"] = refs
+        elif etype == "pin":
+            rec["pinned"] = True
+        elif etype == "unpin":
+            rec["pinned"] = False
+        elif etype == "audit_suspect":
+            rec["trust_state"] = "suspect"
+            if payload["reason"] in ("checksum_mismatch", "missing_file"):
+                rec["hash_status"] = "mismatched"
+        elif etype == "suspect_clear":
+            rec["trust_state"] = "ok"
+            rec["sha256"] = payload["verified_sha256"]
+            rec["size"] = payload["new_size"]
+            rec["hash_status"] = payload["new_hash_status"]
+        elif etype == "project_register":
+            rec.update({
+                "kind": "project", "path_or_root": payload["root"],
+                "name": payload["name"],
+                "git_protected": payload["git_protected"],
+                "scan_permission": payload["scan_permission"],
+                "stack": payload["stack"],
+                "features": [dict(f) for f in payload["features"]],
+            })
+        elif etype == "project_feature_upsert":
+            feats = {(f["capability"], f["pattern"]): f
+                     for f in rec["features"]}
+            for f in payload["features"]:
+                feats[(f["capability"], f["pattern"])] = dict(f)
+            rec["features"] = [feats[k] for k in sorted(feats)]
+        elif etype == "project_card_update":
+            if payload.get("name") is not None:
+                rec["name"] = payload["name"]
+            if payload.get("git_protected") is not None:
+                rec["git_protected"] = payload["git_protected"]
+            if payload.get("scan_permission") is not None:
+                rec["scan_permission"] = payload["scan_permission"]
+            if payload.get("stack_replace") is not None:
+                rec["stack"] = payload["stack_replace"]
+            if payload.get("root_replace") is not None:
+                rec["path_or_root"] = payload["root_replace"]
+        elif etype == "transition_prepare":
+            for item in payload["items"]:
+                state["pending_prepares"][
+                    (payload["dry_run_id"], item["entity_id"])] = obj
+                irec = records.setdefault(item["entity_id"],
+                                          default_record(item["entity_id"]))
+                irec["archive_member"] = item["archive_member"]
+        elif etype == "transition_commit":
+            state["commits"][payload["dry_run_id"]] = {
+                **obj, "payload": payload}
+            for item in payload["items"]:
+                # transition_commit is state-defining PER ITEM (the
+                # envelope is sys_journal for multi-item transitions, so
+                # the envelope-level bookkeeping above never fires).
+                state["evaluated"][item["entity_id"]] = obj["event_id"]
+                irec = records.setdefault(item["entity_id"],
+                                          default_record(item["entity_id"]))
+                irec["archive_path"] = payload["archive_path"]
+                irec["tier"] = payload["to_tier"]
+                irec["source_removed"] = False
+                state["pending_prepares"].pop(
+                    (payload["dry_run_id"], item["entity_id"]), None)
+        elif etype == "transition_source_removed":
+            for item in payload["items"]:
+                irec = records.setdefault(item["entity_id"],
+                                          default_record(item["entity_id"]))
+                irec["source_removed"] = True
+        elif etype == "transition_fail":
+            for item in payload.get("items", []):
+                state["pending_prepares"].pop(
+                    (payload["dry_run_id"], item["entity_id"]), None)
+        elif etype == "reheat":
+            rec["archive_path"] = None
+            rec["archive_member"] = None
+            rec["tier"] = "Hot"
+            rec["path_or_root"] = payload["restored_path"]
+            rec["sha256"] = payload["sha256"]
+            rec["source_removed"] = False
+        elif etype == "tombstone":
+            rec["deleted"] = True
+
+    def _finalize_temperatures(self, state, now):
+        policy = self.policy() if os.path.exists(self.policy_path) \
+            else DEFAULT_POLICY
+        for ent, rec in state["records"].items():
+            rec["_evaluated"] = state["evaluated"].get(ent)
+            act = state["activity"].get(ent)
+            if act:
+                rec["last_activity_ts"] = act
+                rec["temperature_inferred"] = False
+                age = (now - parse_iso(act)).total_seconds()
+                if rec["tier"] == "Hot" and not rec.get("_legacy"):
+                    rec["tier"] = self._temperature_for_age(age, policy)
+            elif rec.get("_legacy"):
+                rec["temperature_inferred"] = True
+                path = rec["path_or_root"]
+                if path and os.path.exists(path):
+                    mtime = datetime.fromtimestamp(
+                        os.path.getmtime(path), tz=timezone.utc)
+                    rec["last_activity_ts"] = iso(mtime)
+                    age = (now - mtime).total_seconds()
+                    if rec["tier"] == "Hot":
+                        rec["tier"] = self._temperature_for_age(age, policy)
+
+    @staticmethod
+    def _temperature_for_age(age_seconds, policy):
+        if age_seconds < policy["hot_days"] * 86400:
+            return "Hot"
+        if age_seconds < policy["warm_days"] * 86400:
+            return "Warm"
+        if age_seconds < policy["cold_days"] * 86400:
+            return "Cold"
+        return "Frozen"
+
+    def rebuild(self, now=None):
+        """Rebuild catalog.jsonl + malformed_lines.jsonl + project cards
+        from a pure replay. Caller holds the lock (or accepts the race in
+        tests). Returns the replay state."""
+        state = self.replay(now=now)
+        self._incomplete = state["incomplete"]
+        meta = {"catalog_status": ("incomplete_unsupported_schema"
+                                   if state["incomplete"] else "ok")}
+        if state["incomplete"]:
+            meta["unsupported_line"] = state["unsupported_at"]
+        lines = [dump_compact(meta)]
+        public_keys = [k for k in default_record("x")]
+        for eid in sorted(state["records"]):
+            if eid in ("sys_policy", "sys_journal"):
+                continue  # system events never become catalog records
+            rec = state["records"][eid]
+            out = {k: rec.get(k) for k in public_keys}
+            out["kind"] = rec["kind"]
+            lines.append(dump_compact(out))
+        atomic_write(self.catalog_path,
+                     ("\n".join(lines) + "\n").encode("utf-8"))
+        mlines = [dump_compact(m) for m in state["malformed"]]
+        atomic_write(self.malformed_path,
+                     (("\n".join(mlines) + "\n") if mlines else "")
+                     .encode("utf-8"))
+        for eid, rec in state["records"].items():
+            if rec["kind"] == "project" and rec["path_or_root"]:
+                shard = os.path.join(rec["path_or_root"], ".artifact-lorekeeper")
+                if os.path.isdir(rec["path_or_root"]):
+                    os.makedirs(shard, exist_ok=True)
+                    card = {k: rec.get(k) for k in (
+                        "entity_id", "name", "git_protected",
+                        "scan_permission", "stack", "features")}
+                    atomic_write(os.path.join(shard, "card.json"),
+                                 (dump_compact(card) + "\n").encode("utf-8"))
+        return state
+
+    def write_checkpoint(self):
+        """Snapshot the current catalog records and append a checkpoint
+        event naming them. Caller holds no lock; this helper locks."""
+        state = self.replay()
+        snap = {"records": {}}
+        for eid, rec in state["records"].items():
+            keep = {k: v for k, v in rec.items() if not k.startswith("_")}
+            keep["_legacy"] = bool(rec.get("_legacy"))
+            keep["_evaluated"] = state["evaluated"].get(eid)
+            keep["_activity_max"] = state["activity"].get(eid)
+            snap["records"][eid] = keep
+        lines = self._read_journal_lines()
+        rel = f"backups/snapshot-{len(lines) + 1}.json"
+        data = dump_compact(snap).encode("utf-8")
+        atomic_write(os.path.join(self.home, rel), data)
+        with self.lock():
+            ev = self._append_unlocked(
+                "checkpoint", "sys_journal",
+                {"snapshot_path": rel,
+                 "catalog_sha256": sha256_bytes(data),
+                 "up_to_event_id": self._last_event_id(),
+                 "up_to_line_number": len(lines)})
+            self.rebuild()
+        return ev
+
+    def _last_event_id(self):
+        last = None
+        for raw in self._read_journal_lines():
+            try:
+                obj = json.loads(raw.decode("utf-8"))
+                if isinstance(obj, dict) and "event_id" in obj:
+                    last = obj["event_id"]
+            except (ValueError, UnicodeDecodeError):
+                continue
+        return last
+
+    def read_catalog_records(self):
+        records = {}
+        if os.path.exists(self.catalog_path):
+            with open(self.catalog_path, "rb") as fh:
+                for line in fh:
+                    obj = json.loads(line.decode("utf-8"))
+                    if "entity_id" in obj:
+                        records[obj["entity_id"]] = obj
+        return records

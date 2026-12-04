@@ -1,0 +1,1391 @@
+{
+ "$schema": "http://json-schema.org/draft-07/schema#",
+ "additionalProperties": false,
+ "allOf": [
+  {
+   "oneOf": [
+    {
+     "properties": {
+      "event_type": {
+       "const": "initialize"
+      },
+      "payload": {
+       "$ref": "#/definitions/p_initialize"
+      }
+     },
+     "required": [
+      "event_type",
+      "payload"
+     ]
+    },
+    {
+     "properties": {
+      "event_type": {
+       "const": "policy_approve"
+      },
+      "payload": {
+       "$ref": "#/definitions/p_policy_approve"
+      }
+     },
+     "required": [
+      "event_type",
+      "payload"
+     ]
+    },
+    {
+     "properties": {
+      "event_type": {
+       "const": "create"
+      },
+      "payload": {
+       "$ref": "#/definitions/p_create"
+      }
+     },
+     "required": [
+      "event_type",
+      "payload"
+     ]
+    },
+    {
+     "properties": {
+      "event_type": {
+       "const": "update"
+      },
+      "payload": {
+       "$ref": "#/definitions/p_update"
+      }
+     },
+     "required": [
+      "event_type",
+      "payload"
+     ]
+    },
+    {
+     "properties": {
+      "event_type": {
+       "const": "access"
+      },
+      "payload": {
+       "$ref": "#/definitions/p_access"
+      }
+     },
+     "required": [
+      "event_type",
+      "payload"
+     ]
+    },
+    {
+     "properties": {
+      "event_type": {
+       "const": "checksum_backfill"
+      },
+      "payload": {
+       "$ref": "#/definitions/p_checksum_backfill"
+      }
+     },
+     "required": [
+      "event_type",
+      "payload"
+     ]
+    },
+    {
+     "properties": {
+      "event_type": {
+       "const": "refs_update"
+      },
+      "payload": {
+       "$ref": "#/definitions/p_refs_update"
+      }
+     },
+     "required": [
+      "event_type",
+      "payload"
+     ]
+    },
+    {
+     "properties": {
+      "event_type": {
+       "const": "project_register"
+      },
+      "payload": {
+       "$ref": "#/definitions/p_project_register"
+      }
+     },
+     "required": [
+      "event_type",
+      "payload"
+     ]
+    },
+    {
+     "properties": {
+      "event_type": {
+       "const": "project_feature_upsert"
+      },
+      "payload": {
+       "$ref": "#/definitions/p_project_feature_upsert"
+      }
+     },
+     "required": [
+      "event_type",
+      "payload"
+     ]
+    },
+    {
+     "properties": {
+      "event_type": {
+       "const": "project_card_update"
+      },
+      "payload": {
+       "$ref": "#/definitions/p_project_card_update"
+      }
+     },
+     "required": [
+      "event_type",
+      "payload"
+     ]
+    },
+    {
+     "properties": {
+      "event_type": {
+       "const": "project_close"
+      },
+      "payload": {
+       "$ref": "#/definitions/p_project_close"
+      }
+     },
+     "required": [
+      "event_type",
+      "payload"
+     ]
+    },
+    {
+     "properties": {
+      "event_type": {
+       "const": "transition_prepare"
+      },
+      "payload": {
+       "$ref": "#/definitions/p_transition_prepare"
+      }
+     },
+     "required": [
+      "event_type",
+      "payload"
+     ]
+    },
+    {
+     "properties": {
+      "event_type": {
+       "const": "transition_commit"
+      },
+      "payload": {
+       "$ref": "#/definitions/p_transition_commit"
+      }
+     },
+     "required": [
+      "event_type",
+      "payload"
+     ]
+    },
+    {
+     "properties": {
+      "event_type": {
+       "const": "transition_source_removed"
+      },
+      "payload": {
+       "$ref": "#/definitions/p_transition_source_removed"
+      }
+     },
+     "required": [
+      "event_type",
+      "payload"
+     ]
+    },
+    {
+     "properties": {
+      "event_type": {
+       "const": "transition_fail"
+      },
+      "payload": {
+       "$ref": "#/definitions/p_transition_fail"
+      }
+     },
+     "required": [
+      "event_type",
+      "payload"
+     ]
+    },
+    {
+     "properties": {
+      "event_type": {
+       "const": "remote_verify"
+      },
+      "payload": {
+       "$ref": "#/definitions/p_remote_verify"
+      }
+     },
+     "required": [
+      "event_type",
+      "payload"
+     ]
+    },
+    {
+     "properties": {
+      "event_type": {
+       "const": "reheat"
+      },
+      "payload": {
+       "$ref": "#/definitions/p_reheat"
+      }
+     },
+     "required": [
+      "event_type",
+      "payload"
+     ]
+    },
+    {
+     "properties": {
+      "event_type": {
+       "const": "pin"
+      },
+      "payload": {
+       "$ref": "#/definitions/p_reason"
+      }
+     },
+     "required": [
+      "event_type",
+      "payload"
+     ]
+    },
+    {
+     "properties": {
+      "event_type": {
+       "const": "unpin"
+      },
+      "payload": {
+       "$ref": "#/definitions/p_reason"
+      }
+     },
+     "required": [
+      "event_type",
+      "payload"
+     ]
+    },
+    {
+     "properties": {
+      "event_type": {
+       "const": "audit_suspect"
+      },
+      "payload": {
+       "$ref": "#/definitions/p_audit_suspect"
+      }
+     },
+     "required": [
+      "event_type",
+      "payload"
+     ]
+    },
+    {
+     "properties": {
+      "event_type": {
+       "const": "suspect_clear"
+      },
+      "payload": {
+       "$ref": "#/definitions/p_suspect_clear"
+      }
+     },
+     "required": [
+      "event_type",
+      "payload"
+     ]
+    },
+    {
+     "properties": {
+      "event_type": {
+       "const": "supersede"
+      },
+      "payload": {
+       "$ref": "#/definitions/p_supersede"
+      }
+     },
+     "required": [
+      "event_type",
+      "payload"
+     ]
+    },
+    {
+     "properties": {
+      "event_type": {
+       "const": "intake_backlog"
+      },
+      "payload": {
+       "$ref": "#/definitions/p_intake_backlog"
+      }
+     },
+     "required": [
+      "event_type",
+      "payload"
+     ]
+    },
+    {
+     "properties": {
+      "event_type": {
+       "const": "tombstone"
+      },
+      "payload": {
+       "$ref": "#/definitions/p_tombstone"
+      }
+     },
+     "required": [
+      "event_type",
+      "payload"
+     ]
+    },
+    {
+     "properties": {
+      "event_type": {
+       "const": "operation_fail"
+      },
+      "payload": {
+       "$ref": "#/definitions/p_operation_fail"
+      }
+     },
+     "required": [
+      "event_type",
+      "payload"
+     ]
+    },
+    {
+     "properties": {
+      "event_type": {
+       "const": "checkpoint"
+      },
+      "payload": {
+       "$ref": "#/definitions/p_checkpoint"
+      }
+     },
+     "required": [
+      "event_type",
+      "payload"
+     ]
+    },
+    {
+     "properties": {
+      "payload": {
+       "$ref": "#/definitions/sidecar_ref"
+      }
+     },
+     "required": [
+      "event_type",
+      "payload"
+     ]
+    }
+   ]
+  }
+ ],
+ "definitions": {
+  "abs_path": {
+   "pattern": "^/",
+   "type": "string"
+  },
+  "commit_item": {
+   "additionalProperties": false,
+   "properties": {
+    "entity_id": {
+     "$ref": "#/definitions/entity_ref"
+    },
+    "original_path": {
+     "$ref": "#/definitions/abs_path"
+    },
+    "source_sha256": {
+     "$ref": "#/definitions/hex64_or_null"
+    }
+   },
+   "required": [
+    "entity_id",
+    "source_sha256",
+    "original_path"
+   ],
+   "type": "object"
+  },
+  "entity_ref": {
+   "pattern": "^(art_[0-9a-f]{16}|prj_[0-9a-f]{16}|sys_policy|sys_journal)$",
+   "type": "string"
+  },
+  "fail_item": {
+   "additionalProperties": false,
+   "properties": {
+    "entity_id": {
+     "$ref": "#/definitions/entity_ref"
+    },
+    "phase": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "reason": {
+     "minLength": 1,
+     "type": "string"
+    }
+   },
+   "required": [
+    "entity_id",
+    "phase",
+    "reason"
+   ],
+   "type": "object"
+  },
+  "feature": {
+   "additionalProperties": false,
+   "properties": {
+    "capability": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "evidence": {
+     "enum": [
+      "content_read",
+      "filename_inferred",
+      "user_stated"
+     ]
+    },
+    "files": {
+     "items": {
+      "additionalProperties": false,
+      "properties": {
+       "rel_path": {
+        "minLength": 1,
+        "type": "string"
+       },
+       "sha256": {
+        "$ref": "#/definitions/hex64_or_null"
+       }
+      },
+      "required": [
+       "rel_path",
+       "sha256"
+      ],
+      "type": "object"
+     },
+     "type": "array"
+    },
+    "pattern": {
+     "minLength": 1,
+     "type": "string"
+    }
+   },
+   "required": [
+    "capability",
+    "pattern",
+    "evidence",
+    "files"
+   ],
+   "type": "object"
+  },
+  "hash_status": {
+   "enum": [
+    "baseline_recorded",
+    "matched",
+    "mismatched",
+    "oversized",
+    "legacy_unverified"
+   ]
+  },
+  "hex64": {
+   "pattern": "^[0-9a-f]{64}$",
+   "type": "string"
+  },
+  "hex64_or_null": {
+   "pattern": "^[0-9a-f]{64}$",
+   "type": [
+    "string",
+    "null"
+   ]
+  },
+  "p_access": {
+   "additionalProperties": false,
+   "properties": {
+    "reason": {
+     "enum": [
+      "user_read",
+      "agent_read"
+     ]
+    },
+    "sha256_at_read": {
+     "$ref": "#/definitions/hex64_or_null"
+    }
+   },
+   "required": [
+    "reason",
+    "sha256_at_read"
+   ],
+   "type": "object"
+  },
+  "p_audit_suspect": {
+   "additionalProperties": false,
+   "properties": {
+    "observed_sha256": {
+     "$ref": "#/definitions/hex64_or_null"
+    },
+    "reason": {
+     "enum": [
+      "checksum_mismatch",
+      "missing_file",
+      "supersede_fork",
+      "dangling_supersede"
+     ]
+    },
+    "report_path": {
+     "type": [
+      "string",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "reason",
+    "observed_sha256",
+    "report_path"
+   ],
+   "type": "object"
+  },
+  "p_checkpoint": {
+   "additionalProperties": false,
+   "properties": {
+    "catalog_sha256": {
+     "$ref": "#/definitions/hex64"
+    },
+    "snapshot_path": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "up_to_event_id": {
+     "pattern": "^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{32}$",
+     "type": "string"
+    },
+    "up_to_line_number": {
+     "minimum": 1,
+     "type": "integer"
+    }
+   },
+   "required": [
+    "snapshot_path",
+    "catalog_sha256",
+    "up_to_event_id",
+    "up_to_line_number"
+   ],
+   "type": "object"
+  },
+  "p_checksum_backfill": {
+   "additionalProperties": false,
+   "properties": {
+    "result": {
+     "enum": [
+      "baseline_recorded",
+      "matched",
+      "mismatched"
+     ]
+    },
+    "sha256": {
+     "$ref": "#/definitions/hex64"
+    },
+    "size": {
+     "minimum": 0,
+     "type": "integer"
+    }
+   },
+   "required": [
+    "sha256",
+    "size",
+    "result"
+   ],
+   "type": "object"
+  },
+  "p_create": {
+   "additionalProperties": false,
+   "properties": {
+    "hash_status": {
+     "$ref": "#/definitions/hash_status"
+    },
+    "legacy": {
+     "type": "boolean"
+    },
+    "path": {
+     "$ref": "#/definitions/abs_path"
+    },
+    "refs": {
+     "items": {
+      "$ref": "#/definitions/entity_ref"
+     },
+     "type": "array"
+    },
+    "sha256": {
+     "$ref": "#/definitions/hex64_or_null"
+    },
+    "size": {
+     "minimum": 0,
+     "type": "integer"
+    },
+    "summary": {
+     "maxLength": 200,
+     "type": "string"
+    },
+    "summary_evidence": {
+     "$ref": "#/definitions/summary_evidence"
+    }
+   },
+   "required": [
+    "path",
+    "size",
+    "sha256",
+    "hash_status",
+    "summary",
+    "summary_evidence",
+    "refs",
+    "legacy"
+   ],
+   "type": "object"
+  },
+  "p_initialize": {
+   "additionalProperties": false,
+   "properties": {
+    "home": {
+     "$ref": "#/definitions/abs_path"
+    },
+    "managed_zone_proposed": {
+     "pattern": "^/",
+     "type": [
+      "string",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "home",
+    "managed_zone_proposed"
+   ],
+   "type": "object"
+  },
+  "p_intake_backlog": {
+   "additionalProperties": false,
+   "properties": {
+    "reason": {
+     "type": "string"
+    },
+    "root": {
+     "$ref": "#/definitions/abs_path"
+    },
+    "unprocessed_count": {
+     "minimum": 0,
+     "type": "integer"
+    }
+   },
+   "required": [
+    "root",
+    "unprocessed_count",
+    "reason"
+   ],
+   "type": "object"
+  },
+  "p_operation_fail": {
+   "additionalProperties": false,
+   "properties": {
+    "operation": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "reason": {
+     "minLength": 1,
+     "type": "string"
+    }
+   },
+   "required": [
+    "operation",
+    "reason"
+   ],
+   "type": "object"
+  },
+  "p_policy_approve": {
+   "additionalProperties": false,
+   "properties": {
+    "approved_by": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "managed_zone": {
+     "$ref": "#/definitions/abs_path"
+    },
+    "policy_sha256": {
+     "$ref": "#/definitions/hex64"
+    }
+   },
+   "required": [
+    "policy_sha256",
+    "managed_zone",
+    "approved_by"
+   ],
+   "type": "object"
+  },
+  "p_project_card_update": {
+   "additionalProperties": false,
+   "properties": {
+    "git_protected": {
+     "type": [
+      "boolean",
+      "null"
+     ]
+    },
+    "name": {
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "root_replace": {
+     "pattern": "^/",
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "scan_permission": {
+     "enum": [
+      "allowed",
+      "ask_each_time",
+      null
+     ]
+    },
+    "stack_replace": {
+     "items": {
+      "$ref": "#/definitions/stack_item"
+     },
+     "type": [
+      "array",
+      "null"
+     ]
+    }
+   },
+   "type": "object"
+  },
+  "p_project_close": {
+   "additionalProperties": false,
+   "properties": {
+    "inspected_scope": {
+     "additionalProperties": false,
+     "properties": {
+      "files_checked": {
+       "minimum": 0,
+       "type": "integer"
+      },
+      "paths": {
+       "items": {
+        "type": "string"
+       },
+       "type": "array"
+      }
+     },
+     "required": [
+      "paths",
+      "files_checked"
+     ],
+     "type": "object"
+    }
+   },
+   "required": [
+    "inspected_scope"
+   ],
+   "type": "object"
+  },
+  "p_project_feature_upsert": {
+   "additionalProperties": false,
+   "properties": {
+    "features": {
+     "items": {
+      "$ref": "#/definitions/feature"
+     },
+     "type": "array"
+    }
+   },
+   "required": [
+    "features"
+   ],
+   "type": "object"
+  },
+  "p_project_register": {
+   "additionalProperties": false,
+   "properties": {
+    "features": {
+     "items": {
+      "$ref": "#/definitions/feature"
+     },
+     "type": "array"
+    },
+    "git_protected": {
+     "type": "boolean"
+    },
+    "name": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "root": {
+     "$ref": "#/definitions/abs_path"
+    },
+    "scan_permission": {
+     "enum": [
+      "allowed",
+      "ask_each_time"
+     ]
+    },
+    "stack": {
+     "items": {
+      "$ref": "#/definitions/stack_item"
+     },
+     "type": "array"
+    }
+   },
+   "required": [
+    "name",
+    "root",
+    "git_protected",
+    "scan_permission",
+    "stack",
+    "features"
+   ],
+   "type": "object"
+  },
+  "p_reason": {
+   "additionalProperties": false,
+   "properties": {
+    "reason": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "reason"
+   ],
+   "type": "object"
+  },
+  "p_refs_update": {
+   "additionalProperties": false,
+   "properties": {
+    "add": {
+     "items": {
+      "$ref": "#/definitions/entity_ref"
+     },
+     "type": "array"
+    },
+    "remove": {
+     "items": {
+      "$ref": "#/definitions/entity_ref"
+     },
+     "type": "array"
+    }
+   },
+   "required": [
+    "add",
+    "remove"
+   ],
+   "type": "object"
+  },
+  "p_reheat": {
+   "additionalProperties": false,
+   "properties": {
+    "archive_path": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "destination_overridden": {
+     "type": "boolean"
+    },
+    "from_tier": {
+     "enum": [
+      "Warm",
+      "Cold",
+      "Frozen"
+     ]
+    },
+    "restored_path": {
+     "$ref": "#/definitions/abs_path"
+    },
+    "sha256": {
+     "$ref": "#/definitions/hex64_or_null"
+    }
+   },
+   "required": [
+    "from_tier",
+    "archive_path",
+    "restored_path",
+    "sha256",
+    "destination_overridden"
+   ],
+   "type": "object"
+  },
+  "p_remote_verify": {
+   "additionalProperties": false,
+   "properties": {
+    "archive_path": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "remote_sha256": {
+     "$ref": "#/definitions/hex64"
+    },
+    "remote_uri": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "verified": {
+     "const": true
+    }
+   },
+   "required": [
+    "archive_path",
+    "remote_uri",
+    "remote_sha256",
+    "verified"
+   ],
+   "type": "object"
+  },
+  "p_supersede": {
+   "additionalProperties": false,
+   "properties": {
+    "corrected_payload": {
+     "type": "object"
+    },
+    "supersedes_event_id": {
+     "pattern": "^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{32}$",
+     "type": "string"
+    }
+   },
+   "required": [
+    "supersedes_event_id",
+    "corrected_payload"
+   ],
+   "type": "object"
+  },
+  "p_suspect_clear": {
+   "additionalProperties": false,
+   "properties": {
+    "approved_by": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "new_hash_status": {
+     "enum": [
+      "baseline_recorded",
+      "oversized",
+      "legacy_unverified"
+     ]
+    },
+    "new_size": {
+     "minimum": 0,
+     "type": [
+      "integer",
+      "null"
+     ]
+    },
+    "resolution_reason": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "verified_sha256": {
+     "$ref": "#/definitions/hex64_or_null"
+    }
+   },
+   "required": [
+    "resolution_reason",
+    "verified_sha256",
+    "new_size",
+    "new_hash_status",
+    "approved_by"
+   ],
+   "type": "object"
+  },
+  "p_tombstone": {
+   "additionalProperties": false,
+   "properties": {
+    "dry_run_id": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "reason": {
+     "type": "string"
+    },
+    "removed_path": {
+     "$ref": "#/definitions/abs_path"
+    }
+   },
+   "required": [
+    "reason",
+    "dry_run_id",
+    "removed_path"
+   ],
+   "type": "object"
+  },
+  "p_transition_commit": {
+   "additionalProperties": false,
+   "properties": {
+    "archive_path": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "archive_sha256": {
+     "$ref": "#/definitions/hex64"
+    },
+    "dry_run_id": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "from_tier": {
+     "enum": [
+      "Hot",
+      "Warm",
+      "Cold",
+      "Frozen"
+     ]
+    },
+    "items": {
+     "items": {
+      "$ref": "#/definitions/commit_item"
+     },
+     "minItems": 1,
+     "type": "array"
+    },
+    "to_tier": {
+     "enum": [
+      "Hot",
+      "Warm",
+      "Cold",
+      "Frozen"
+     ]
+    }
+   },
+   "required": [
+    "dry_run_id",
+    "from_tier",
+    "to_tier",
+    "archive_path",
+    "archive_sha256",
+    "items"
+   ],
+   "type": "object"
+  },
+  "p_transition_fail": {
+   "additionalProperties": false,
+   "properties": {
+    "dry_run_id": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "items": {
+     "items": {
+      "$ref": "#/definitions/fail_item"
+     },
+     "type": "array"
+    },
+    "phase": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "reason": {
+     "minLength": 1,
+     "type": "string"
+    }
+   },
+   "required": [
+    "dry_run_id",
+    "phase",
+    "reason",
+    "items"
+   ],
+   "type": "object"
+  },
+  "p_transition_prepare": {
+   "additionalProperties": false,
+   "properties": {
+    "dry_run_id": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "final_archive_path": {
+     "$ref": "#/definitions/abs_path"
+    },
+    "items": {
+     "items": {
+      "$ref": "#/definitions/prepare_item"
+     },
+     "minItems": 1,
+     "type": "array"
+    },
+    "manifest_sha256": {
+     "$ref": "#/definitions/hex64"
+    },
+    "temp_archive_path": {
+     "$ref": "#/definitions/abs_path"
+    },
+    "tool": {
+     "$ref": "#/definitions/tool"
+    }
+   },
+   "required": [
+    "dry_run_id",
+    "items",
+    "temp_archive_path",
+    "final_archive_path",
+    "manifest_sha256",
+    "tool"
+   ],
+   "type": "object"
+  },
+  "p_transition_source_removed": {
+   "additionalProperties": false,
+   "properties": {
+    "archive_path": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "items": {
+     "items": {
+      "$ref": "#/definitions/removed_item"
+     },
+     "type": "array"
+    },
+    "removed_paths": {
+     "items": {
+      "type": "string"
+     },
+     "type": "array"
+    }
+   },
+   "required": [
+    "archive_path",
+    "removed_paths",
+    "items"
+   ],
+   "type": "object"
+  },
+  "p_update": {
+   "additionalProperties": false,
+   "properties": {
+    "hash_status": {
+     "$ref": "#/definitions/hash_status"
+    },
+    "new_path": {
+     "pattern": "^/",
+     "type": [
+      "string",
+      "null"
+     ]
+    },
+    "path": {
+     "$ref": "#/definitions/abs_path"
+    },
+    "sha256": {
+     "$ref": "#/definitions/hex64_or_null"
+    },
+    "size": {
+     "minimum": 0,
+     "type": "integer"
+    },
+    "summary": {
+     "maxLength": 200,
+     "type": "string"
+    },
+    "summary_evidence": {
+     "$ref": "#/definitions/summary_evidence"
+    }
+   },
+   "required": [
+    "path",
+    "new_path",
+    "size",
+    "sha256",
+    "hash_status"
+   ],
+   "type": "object"
+  },
+  "prepare_item": {
+   "additionalProperties": false,
+   "properties": {
+    "archive_member": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "entity_id": {
+     "$ref": "#/definitions/entity_ref"
+    },
+    "source_path": {
+     "$ref": "#/definitions/abs_path"
+    },
+    "source_sha256": {
+     "$ref": "#/definitions/hex64_or_null"
+    }
+   },
+   "required": [
+    "entity_id",
+    "source_path",
+    "source_sha256",
+    "archive_member"
+   ],
+   "type": "object"
+  },
+  "removed_item": {
+   "additionalProperties": false,
+   "properties": {
+    "entity_id": {
+     "$ref": "#/definitions/entity_ref"
+    },
+    "original_path": {
+     "$ref": "#/definitions/abs_path"
+    }
+   },
+   "required": [
+    "entity_id",
+    "original_path"
+   ],
+   "type": "object"
+  },
+  "sidecar_ref": {
+   "additionalProperties": false,
+   "properties": {
+    "sidecar": {
+     "$ref": "sidecar.schema.json"
+    }
+   },
+   "required": [
+    "sidecar"
+   ],
+   "type": "object"
+  },
+  "stack_item": {
+   "additionalProperties": false,
+   "properties": {
+    "evidence": {
+     "enum": [
+      "content_read",
+      "filename_inferred",
+      "user_stated"
+     ]
+    },
+    "name": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "version": {
+     "type": [
+      "string",
+      "null"
+     ]
+    }
+   },
+   "required": [
+    "name",
+    "version",
+    "evidence"
+   ],
+   "type": "object"
+  },
+  "summary_evidence": {
+   "enum": [
+    "content_read",
+    "filename_inferred",
+    "user_stated"
+   ]
+  },
+  "tool": {
+   "additionalProperties": false,
+   "properties": {
+    "args": {
+     "items": {
+      "type": "string"
+     },
+     "type": "array"
+    },
+    "name": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "version": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "name",
+    "version",
+    "args"
+   ],
+   "type": "object"
+  }
+ },
+ "properties": {
+  "author": {
+   "minLength": 1,
+   "type": "string"
+  },
+  "entity_id": {
+   "pattern": "^(art_[0-9a-f]{16}|prj_[0-9a-f]{16}|sys_policy|sys_journal)$",
+   "type": "string"
+  },
+  "event_id": {
+   "pattern": "^[0-9]{8}T[0-9]{6}Z-[0-9a-f]{32}$",
+   "type": "string"
+  },
+  "event_type": {
+   "enum": [
+    "initialize",
+    "policy_approve",
+    "create",
+    "update",
+    "access",
+    "checksum_backfill",
+    "refs_update",
+    "project_register",
+    "project_feature_upsert",
+    "project_card_update",
+    "project_close",
+    "transition_prepare",
+    "transition_commit",
+    "transition_source_removed",
+    "transition_fail",
+    "remote_verify",
+    "reheat",
+    "pin",
+    "unpin",
+    "audit_suspect",
+    "suspect_clear",
+    "supersede",
+    "intake_backlog",
+    "tombstone",
+    "operation_fail",
+    "checkpoint"
+   ]
+  },
+  "evidence": {
+   "enum": [
+    "read",
+    "stated",
+    "inferred"
+   ]
+  },
+  "payload": {
+   "type": "object"
+  },
+  "schema_version": {
+   "const": 1
+  },
+  "ts": {
+   "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+   "type": "string"
+  }
+ },
+ "required": [
+  "schema_version",
+  "event_id",
+  "ts",
+  "event_type",
+  "entity_id",
+  "author",
+  "evidence",
+  "payload"
+ ],
+ "title": "artifact-lorekeeper journal event",
+ "type": "object"
+}

@@ -1,0 +1,175 @@
+{
+ "$schema": "http://json-schema.org/draft-07/schema#",
+ "additionalProperties": false,
+ "properties": {
+  "archive_member": {
+   "type": [
+    "string",
+    "null"
+   ]
+  },
+  "archive_path": {
+   "type": [
+    "string",
+    "null"
+   ]
+  },
+  "author": {
+   "type": "string"
+  },
+  "deleted": {
+   "type": "boolean"
+  },
+  "entity_id": {
+   "pattern": "^(art_[0-9a-f]{16}|prj_[0-9a-f]{16}|sys_policy|sys_journal)$",
+   "type": "string"
+  },
+  "features": {
+   "items": {
+    "type": "object"
+   },
+   "type": "array"
+  },
+  "git_protected": {
+   "type": [
+    "boolean",
+    "null"
+   ]
+  },
+  "hash_status": {
+   "enum": [
+    "baseline_recorded",
+    "matched",
+    "mismatched",
+    "oversized",
+    "legacy_unverified"
+   ]
+  },
+  "kind": {
+   "enum": [
+    "artifact",
+    "project"
+   ]
+  },
+  "last_activity_ts": {
+   "type": [
+    "string",
+    "null"
+   ]
+  },
+  "last_event_id": {
+   "type": [
+    "string",
+    "null"
+   ]
+  },
+  "name": {
+   "type": [
+    "string",
+    "null"
+   ]
+  },
+  "path_or_root": {
+   "type": "string"
+  },
+  "pinned": {
+   "type": "boolean"
+  },
+  "refs": {
+   "items": {
+    "type": "string"
+   },
+   "type": "array"
+  },
+  "scan_permission": {
+   "enum": [
+    "allowed",
+    "ask_each_time",
+    null
+   ]
+  },
+  "sha256": {
+   "pattern": "^[0-9a-f]{64}$",
+   "type": [
+    "string",
+    "null"
+   ]
+  },
+  "size": {
+   "minimum": 0,
+   "type": [
+    "integer",
+    "null"
+   ]
+  },
+  "source_removed": {
+   "type": "boolean"
+  },
+  "stack": {
+   "items": {
+    "type": "object"
+   },
+   "type": "array"
+  },
+  "summary": {
+   "type": [
+    "string",
+    "null"
+   ]
+  },
+  "summary_evidence": {
+   "enum": [
+    "content_read",
+    "filename_inferred",
+    "user_stated",
+    null
+   ]
+  },
+  "temperature_inferred": {
+   "type": "boolean"
+  },
+  "tier": {
+   "enum": [
+    "Hot",
+    "Warm",
+    "Cold",
+    "Frozen"
+   ]
+  },
+  "trust_state": {
+   "enum": [
+    "ok",
+    "suspect"
+   ]
+  },
+  "updated_ts": {
+   "type": [
+    "string",
+    "null"
+   ]
+  }
+ },
+ "required": [
+  "entity_id",
+  "kind",
+  "path_or_root",
+  "tier",
+  "temperature_inferred",
+  "last_activity_ts",
+  "pinned",
+  "trust_state",
+  "hash_status",
+  "sha256",
+  "size",
+  "summary",
+  "summary_evidence",
+  "refs",
+  "archive_path",
+  "deleted",
+  "last_event_id",
+  "author",
+  "updated_ts"
+ ],
+ "title": "artifact-lorekeeper catalog record",
+ "type": "object"
+}
