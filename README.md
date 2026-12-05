@@ -245,12 +245,61 @@ See [`references/CONFORMANCE.md`](references/CONFORMANCE.md) for full usage and 
 
 ## Measured results
 
-Recorded 2026-12-05, from the published artifact at the commit current on that date. Every number below states what was actually measured and what it does not cover.
+Recorded 2026-12-05. Every number below states what was actually measured, under what conditions, and what it does not cover.
+
+### The published artifact
 
 - **Packaged conformance runner:** `python3 scripts/conformance_suite.py` → **40 checks, 0 findings** (exit code 0), reproduced identically on three separate runs. Anyone can re-run this against the shipped files.
 - **Modular conformance suite:** a separate, larger test suite (JSON schemas, a dependency-free validator, a reference implementation, and five test modules) passes **48 of 48 tests**: 17 schema validation, 12 replay determinism, 5 concurrency, 7 crash injection, 7 shared-archive properties. Scope, stated plainly: these 48 tests exercise a reference implementation built to the specification; they are not a test of this repository's files byte for byte.
 
-No universal percentage claims are made. Retrieval and foreign-agent compliance measurements exist for this design, but they were earned against a pre-publication build of the specification, so they are not claimed for this published artifact until they are re-measured against it.
+### The retrieval method, on a large real corpus
+
+The catalog's reason to exist is cheaper retrieval. That was measured on a corpus of 14 real study documents totalling **316,233 tokens** (the largest single file is 89,126 tokens), with a one-line-per-file catalog of **520 tokens** — about 0.16% of the corpus. Ten find-the-fact tasks (exact lookup, semantic lookup, cross-file synthesis, decoy resistance between a study book and its own extraction appendix, and questions whose answers are absent from the corpus) were run for **five rounds** with fresh agents each round, one group searching freely (crawl), one reading the catalog first and opening only what it points to (index-first). Cost is **TTOT — total tool-output tokens**: every tool output an agent receives, grep snippets included, counted from machine logs of an instrumented channel rather than from agent self-reports, because an earlier version of this measurement counted only files opened in full and thereby made the crawl method's main cost invisible.
+
+| Measure (average of 5 rounds) | Crawl | Index-first |
+|---|---|---|
+| Tool calls per agent | 19.8 | **9.0** |
+| Total tool-output tokens (TTOT) | 81,751 | **57,670 (−29.5%)** |
+| Whole files opened | **0.4** | 5.6 |
+| Correct answers | 10 of 10 | 10 of 10 |
+
+Index-first wins on calls and on total tokens, and loses on whole files opened: crawling agents answer almost entirely from grep snippets and open nearly nothing in full, while index-first agents open the catalog and then the whole documents it names. The token total is the honest arbiter between those two styles, and it favours the catalog. Two qualitative observations from the same runs: no index-first agent ever opened an 89,126-token extraction appendix, and every agent of both methods reported absent information as absent instead of inventing it. Index-first cost was also the more predictable of the two (round range 46,220–79,134 tokens, against 50,022–141,770 for crawl), because its cost is bounded by construction: the catalog, plus exactly the documents the task needs.
+
+### The retrieval method, on a small corpus
+
+### Before / after: finding the right file
+
+Measured on a cluttered 44-file test workspace, five "find the file that answers this" tasks, agents given the same workspace: one crawls the files directly (before), one reads the catalog first (after). The test was run for three rounds with fresh agents each round and averaged; counts are the agents' task-format self-reports, and correctness was checked against ground truth in every round.
+
+| Round | Before (crawl): tool calls / files opened | After (index-first): tool calls / files opened | Correct |
+|---|---|---|---|
+| 1 | 11 / 5 | 1 / 1 | 5 of 5, both |
+| 2 | 2 / 5 | 6 / 6 | 5 of 5, both |
+| 3 | 2 / 5 | 6 / 6 | 5 of 5, both |
+| **Average** | **5.0 / 5.0** | **4.3 / 4.3** | **5 of 5, both, all rounds** |
+
+Reported plainly: the first round's dramatic gap (11 calls to 1) did not survive averaging. Later crawlers were more efficient, and later index-first agents opened one verification file per task instead of answering from summaries alone. The three-round average shows a modest index-first edge, not a dramatic one, and no universal percentage is derived from it.
+
+### Context-window cost, measured in tokens
+
+The comparison was also measured in tokens (cl100k counts of the full contents of every file opened) on a 59-file workspace: five scenarios, twelve tasks, five rounds with fresh agents each round, averaged. Accuracy was identical everywhere: every agent, both methods, answered all 12 tasks correctly in every round, including reporting absent information as absent instead of inventing it.
+
+| Scenario (tasks) | Crawl: avg tokens read | Index-first: avg tokens read |
+|---|---|---|
+| Exact-term lookup (3) | 509 | 1,838 |
+| Semantic lookup, no shared keywords (3) | 412 | 412 |
+| Cross-file synthesis (2) | 519 | 519 |
+| Decoy resistance: current vs superseded (2) | 379 | 194 |
+| Absent information (2) | 0 | 0 |
+| **Total (12 tasks)** | **1,819** | **2,963** |
+
+The catalog's own 1,329 tokens are charged to the first scenario, where it is read. On this small corpus of small files, the catalog does not pay for itself in tokens: index-first cost **62.9% more** overall. Its one clear token win is decoy resistance, **48.7% fewer tokens**, because the catalog records which file is current — something text search cannot see, so crawling agents opened the superseded draft and the copied recipe to check their status while index-first agents did not need to. Whether the fixed catalog cost amortizes at larger scales is what the large-corpus battery above measures. One method limit: grep result snippets that entered the crawling agents' context were not counted, so the crawl figures are lower bounds.
+
+### Limits
+
+- A companion compliance test — two independent agents given only the specification, cataloging 20 of 20 files correctly at creation — was measured against a pre-publication build of this specification. The equivalent test against this published artifact has not been run, so that result is design evidence only and is not claimed for the shipped files.
+- The retrieval batteries above measure the retrieval method — a static catalog over real documents — not this package operating end to end in foreign agents' hands.
+- TTOT counts the instrumented channel's outputs; the small fixed envelope of each tool call itself is excluded, and it applies to both methods.
 
 ---
 
