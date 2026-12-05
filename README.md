@@ -379,7 +379,7 @@ Contributions that weaken authorization, permit simulated verification, or allow
 
 ## License
 
-Add the repository's chosen license in a root `LICENSE` file. Until a license is included, the repository should not imply that reuse, modification, or redistribution rights have been granted.
+Released under the [MIT License](LICENSE). Copyright (c) 2026 zulpham. You may use, copy, modify, merge, publish, and distribute this skill, subject to the license's conditions.
 
 ---
 
