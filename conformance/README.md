@@ -19,9 +19,12 @@ conformance/
   schemas/
     event.schema.json     journal event envelope + the exact 26-value
                           event_type enum + per-type payload shapes
-                          (incl. success-only remote_verify)
+                          (incl. success-only remote_verify, and the
+                          optional `origin` field on `create` with enum
+                          born|swept|legacy -- see ORIGIN-SCHEMA-SYNC.md)
     policy.schema.json    canonical policy document
-    catalog.schema.json   one derived catalog record
+    catalog.schema.json   one derived catalog record (carries optional
+                          `origin` on artifact records only)
     dry-run.schema.json   persisted dry-run document (frozen candidate
                           expectations, consumed flag)
     manifest.schema.json  archive manifest embedded in bundles
@@ -38,11 +41,17 @@ conformance/
                           journal append with sidecar substitution,
                           pure replay/rebuild (derived catalog, derived
                           malformed-lines report, checkpoints,
-                          supersede, temperature)
+                          supersede, temperature, `origin` derivation)
     lifecycle.py          dry-runs with atomic consumption, transitions
                           (incl. the Frozen ordering and the
                           shared-archive all-or-repackage rule),
                           reheat, deletion, crash recovery
+    sweep.py              reconciliation sweep (SKILL.md 'Reconciliation
+                          sweep'): session-start and pre-discovery
+                          orphan registration with `origin: swept`,
+                          stability guard, qualifying swept-drift
+                          refresh, missing-file path, intake-backlog
+                          precedence
   tests/
     helpers.py            deterministic fixtures (seeded RNG, fixed clock)
     crash_scenario.py     subprocess scenario runner for G4 (kills itself
@@ -52,6 +61,8 @@ conformance/
     test_g3_concurrency.py  G3 concurrency
     test_g4_crash.py      G4 crash injection
     test_g5_shared.py     G5 shared-archive properties
+    test_sweep.py         sweep tests (pk-000413 section 5.7 scenarios)
+                          + origin schema-sync tests
 ```
 
 ## Running

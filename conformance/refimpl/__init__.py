@@ -4,3 +4,4 @@ from .core import (  # noqa: F401
     EVENT_TYPES, sha256_bytes, sha256_file,
 )
 from . import lifecycle  # noqa: F401
+from . import sweep  # noqa: F401

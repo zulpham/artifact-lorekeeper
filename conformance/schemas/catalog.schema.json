@@ -69,6 +69,13 @@
     "null"
    ]
   },
+  "origin": {
+   "enum": [
+    "born",
+    "swept",
+    "legacy"
+   ]
+  },
   "path_or_root": {
    "type": "string"
   },

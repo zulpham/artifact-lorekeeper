@@ -389,6 +389,12 @@ def default_record(entity_id):
         "source_removed": False, "last_event_id": None, "author": None,
         "updated_ts": None, "name": None, "git_protected": None,
         "scan_permission": None, "stack": [], "features": [],
+        # Provenance of the entry. SKILL.md 'The journal event contract':
+        # an explicit origin always wins; absent -> "born", except
+        # legacy:true -> "legacy". None here means "no create seen yet";
+        # rebuild drops the key for such records (origin is artifact
+        # records only, and catalog.schema.json leaves it optional).
+        "origin": None,
     }
 
 
@@ -693,7 +699,26 @@ class Library:
                 rec["trust_state"] = "suspect"  # supersession fork
             else:
                 superseded_once.add(target)
-                corrections[target] = pay.get("corrected_payload")
+                corrected = pay.get("corrected_payload")
+                # SKILL.md:75 -- a supersede's corrected_payload
+                # carries the target's origin verbatim whenever the
+                # target carries one; the replay default (absent ->
+                # born) applies only when origin is absent from every
+                # version of the create.
+                target_obj = known_ids[target]
+                if target_obj.get("event_type") == "create" \
+                        and isinstance(corrected, dict) \
+                        and "origin" not in corrected:
+                    target_pay = target_obj.get("payload") or {}
+                    if set(target_pay) == {"sidecar"}:
+                        resolved, err = self._resolve_sidecar(target_pay)
+                        if err is None:
+                            target_pay = resolved
+                    if isinstance(target_pay, dict) \
+                            and "origin" in target_pay:
+                        corrected = dict(corrected)
+                        corrected["origin"] = target_pay["origin"]
+                corrections[target] = corrected
 
         for idx, raw, obj in events:
             etype = obj["event_type"]
@@ -764,6 +789,10 @@ class Library:
                 "summary": payload["summary"],
                 "summary_evidence": payload["summary_evidence"],
                 "refs": list(payload["refs"]),
+                # SKILL.md replay precedence: explicit origin wins;
+                # absent -> "born", legacy:true -> "legacy".
+                "origin": payload.get("origin") or (
+                    "legacy" if payload.get("legacy") else "born"),
             })
             rec["_legacy"] = bool(payload["legacy"])
         elif etype == "update":
@@ -919,6 +948,10 @@ class Library:
             rec = state["records"][eid]
             out = {k: rec.get(k) for k in public_keys}
             out["kind"] = rec["kind"]
+            if out.get("origin") is None:
+                # No create seen: origin is artifact records only and
+                # optional in catalog.schema.json, so omit, never null.
+                out.pop("origin", None)
             lines.append(dump_compact(out))
         atomic_write(self.catalog_path,
                      ("\n".join(lines) + "\n").encode("utf-8"))

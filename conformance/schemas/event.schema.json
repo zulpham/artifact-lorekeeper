@@ -500,6 +500,13 @@
     "null"
    ]
   },
+  "origin": {
+   "enum": [
+    "born",
+    "swept",
+    "legacy"
+   ]
+  },
   "p_access": {
    "additionalProperties": false,
    "properties": {
@@ -607,6 +614,9 @@
     },
     "legacy": {
      "type": "boolean"
+    },
+    "origin": {
+     "$ref": "#/definitions/origin"
     },
     "path": {
      "$ref": "#/definitions/abs_path"
