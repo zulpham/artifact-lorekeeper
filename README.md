@@ -16,7 +16,7 @@ AI agents produce useful files, reports, designs, code, and other artifacts quic
 
 Artifact Lorekeeper addresses that problem with four connected capabilities:
 
-- **Artifact registry:** records managed artifacts when they are created or changed.
+- **Artifact registry:** records managed artifacts when they are created or changed, and a reconciliation sweep bounds any miss — nothing in the managed zone stays unrecorded longer than one sweep.
 - **Provenance ledger:** preserves append-only evidence about identity, checksums, activity, trust, and lifecycle state.
 - **Reuse index:** helps agents find existing capabilities before implementing duplicates.
 - **Lifecycle governance:** moves eligible artifacts through controlled storage tiers using explicit policy, dry-runs, verification, and recovery rules.
@@ -40,6 +40,7 @@ Artifact Lorekeeper is designed to fail closed.
 - Archive members are validated before extraction, with limits on count, expanded size, compression ratio, and runtime.
 - Frozen storage requires verified remote identity and checksum before local removal.
 - The catalog can always be rebuilt from the journal; rebuilds never append to the journal.
+- A file that slips past creation-time cataloging is caught by the reconciliation sweep. Swept entries are marked `swept`, carry only a baseline checksum and a filename-inferred summary, and are never presented as verified.
 - If a runtime lacks a required capability, the operation returns `blocked` rather than simulating success.
 
 ---
@@ -80,6 +81,10 @@ transition_prepare
 ```
 
 A partial outcome produces `transition_fail`; it never silently advances to a destructive phase.
+
+### 6. Reconciliation sweep
+
+Cataloging at creation depends on the skill being triggered, and a trigger is a model's decision, not a guarantee. The sweep is the mechanism behind the promise: it compares the managed zone against the journal, under the same library lock and within the scan limits, and registers whatever was missed. It runs at session start and before every catalog search, so a search never answers "not present" for a file that exists but was never registered. Swept files enter at the lowest trust tier — origin `swept`, baseline checksum, summary inferred from the filename — and if a swept file later changes, that drift refreshes the entry instead of condemning it: the file was still being written, not tampered with.
 
 ---
 
@@ -122,6 +127,11 @@ artifact-lorekeeper/
 │
 ├── scripts/
 │   └── conformance_suite.py
+│
+├── conformance/
+│   └── (modular suite: schemas, validator, reference implementation, tests)
+│
+├── ORIGIN-SCHEMA-SYNC.md
 │
 └── references/
     ├── CONFORMANCE.md
