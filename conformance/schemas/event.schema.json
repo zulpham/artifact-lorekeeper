@@ -370,6 +370,23 @@
     },
     {
      "properties": {
+      "entity_id": {
+       "const": "sys_journal"
+      },
+      "event_type": {
+       "const": "writer_migration"
+      },
+      "payload": {
+       "$ref": "#/definitions/p_writer_migration"
+      }
+     },
+     "required": [
+      "event_type",
+      "payload"
+     ]
+    },
+    {
+     "properties": {
       "payload": {
        "$ref": "#/definitions/sidecar_ref"
       }
@@ -1212,6 +1229,54 @@
    ],
    "type": "object"
   },
+  "p_writer_migration": {
+   "additionalProperties": false,
+   "properties": {
+    "cli_name": {
+     "const": "artifact-lorekeeper"
+    },
+    "cli_version": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "from_journal_schema_version": {
+     "const": 1
+    },
+    "minimum_cli_version": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "prior_contract_version": {
+     "minLength": 1,
+     "type": "string"
+    },
+    "reason": {
+     "maxLength": 200,
+     "type": "string"
+    },
+    "registry_version": {
+     "minimum": 1,
+     "type": "integer"
+    },
+    "to_journal_schema_version": {
+     "const": 2
+    },
+    "writer_mode": {
+     "const": "cli_required"
+    }
+   },
+   "required": [
+    "from_journal_schema_version",
+    "to_journal_schema_version",
+    "prior_contract_version",
+    "registry_version",
+    "cli_name",
+    "cli_version",
+    "writer_mode",
+    "minimum_cli_version"
+   ],
+   "type": "object"
+  },
   "prepare_item": {
    "additionalProperties": false,
    "properties": {
@@ -1365,7 +1430,8 @@
     "intake_backlog",
     "tombstone",
     "operation_fail",
-    "checkpoint"
+    "checkpoint",
+    "writer_migration"
    ]
   },
   "evidence": {

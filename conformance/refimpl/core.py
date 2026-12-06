@@ -22,24 +22,22 @@ import zipfile
 from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from schemas import registry as R  # noqa: E402
 from schemas import validate as V  # noqa: E402
 
-EVENT_TYPES = [
-    "initialize", "policy_approve", "create", "update", "access",
-    "checksum_backfill", "refs_update", "project_register",
-    "project_feature_upsert", "project_card_update", "project_close",
-    "transition_prepare", "transition_commit", "transition_source_removed",
-    "transition_fail", "remote_verify", "reheat", "pin", "unpin",
-    "audit_suspect", "suspect_clear", "supersede", "intake_backlog",
-    "tombstone", "operation_fail", "checkpoint",
-]
+# The registry is the source of truth. EVENT_TYPES is the current
+# journal generation; LEGACY_EVENT_TYPES remains available for
+# generation-aware diagnostics and migration tests.
+EVENT_TYPES = R.current_event_types()
+LEGACY_EVENT_TYPES = R.legacy_event_types()
 EVENT_TYPE_SET = set(EVENT_TYPES)
 STATE_DEFINING = {
     "create", "update", "reheat", "checksum_backfill", "transition_commit",
     "suspect_clear", "pin", "unpin",
 }
 ACTIVITY_TYPES = {"create", "update", "access", "reheat"}
-SUPPORTED_SCHEMA_VERSIONS = {1}
+SUPPORTED_SCHEMA_VERSIONS = set(
+    R.load_registry()["envelope"]["supported_schema_versions"])
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 TIERS = ["Hot", "Warm", "Cold", "Frozen"]
 

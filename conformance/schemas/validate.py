@@ -11,6 +11,11 @@ import json
 import os
 import re
 
+try:
+    from . import registry as _registry
+except ImportError:  # pragma: no cover - direct module loading
+    import registry as _registry
+
 SCHEMA_DIR = os.path.dirname(os.path.abspath(__file__))
 _cache = {}
 
@@ -148,4 +153,6 @@ def check_envelope_rules(event):
 
 def validate_event(event):
     schema = load_schema("event.schema.json")
-    return validate(event, schema) + check_envelope_rules(event)
+    return (_registry.validate_registry_event(event)
+            + validate(event, schema)
+            + check_envelope_rules(event))

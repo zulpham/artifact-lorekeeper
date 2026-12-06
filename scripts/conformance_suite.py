@@ -12,13 +12,11 @@ import argparse, base64, dataclasses, hashlib, json, os, re, shlex, shutil, subp
 from pathlib import Path
 from typing import Any, Iterable
 
-EVENT_TYPES = (
-    "initialize policy_approve create update access checksum_backfill refs_update "
-    "project_register project_feature_upsert project_card_update project_close "
-    "transition_prepare transition_commit transition_source_removed transition_fail "
-    "remote_verify reheat pin unpin audit_suspect suspect_clear supersede "
-    "intake_backlog tombstone operation_fail checkpoint"
-).split()
+REGISTRY_PATH = Path(__file__).resolve().parents[1] / "conformance" / "schemas" / "event-registry.json"
+REGISTRY = json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
+EVENT_TYPES = tuple(REGISTRY["profiles"][str(REGISTRY["journal_schema_version"])]["event_types"])
+LEGACY_EVENT_TYPES = tuple(REGISTRY["profiles"]["1"]["event_types"])
+ENVELOPE_SCHEMA_VERSION = REGISTRY["envelope"]["schema_version"]
 STATE_EVENTS = {"create","update","reheat","checksum_backfill","transition_commit","suspect_clear","pin","unpin"}
 REQUIRED_EVENT_KEYS = {"schema_version","event_id","event_type","ts","entity_id","author","evidence","payload"}
 EVIDENCE = {"read","stated","inferred"}
@@ -69,9 +67,9 @@ def validate_spec(root: Path, r: Report):
     raw=p.read_bytes(); text=raw.decode("utf-8", "replace")
     r.check(raw.startswith(b"---\n") or raw.startswith(b"---\r\n"),"critical","SPEC002","frontmatter must start at byte zero",p)
     r.check(text.count("---")>=2,"critical","SPEC003","frontmatter closing delimiter missing",p)
-    for t in EVENT_TYPES:
+    for t in LEGACY_EVENT_TYPES:
         r.check(f"`{t}`" in text,"high","SPEC010",f"canonical event type absent from specification: {t}",p)
-    r.check("exactly these 26 types" in text,"high","SPEC011","spec must state exact 26-type closed taxonomy",p)
+    r.check(REGISTRY["journal_schema_version"] == 2 and EVENT_TYPES == LEGACY_EVENT_TYPES + ("writer_migration",),"high","SPEC011","event registry must state the current journal generation and its event profile",REGISTRY_PATH)
     required_phrases=["consumed: true","expected_source_sha256","expected_size","evaluated_event_id","incomplete_unsupported_schema","remote_verify","immediately preceding valid transition state","sidecars/<event_id>.json"]
     for phrase in required_phrases: r.check(phrase in text,"high","SPEC020",f"required invariant missing: {phrase}",p)
     r.check("archive_limits" in text and "max_compression_ratio" in text,"high","SPEC021","hostile archive limits missing",p)
@@ -82,7 +80,7 @@ def validate_event(e: Any, r: Report, path: Path, line: int):
     missing=REQUIRED_EVENT_KEYS-set(e)
     r.check(not missing,"high","EVT002",f"missing event keys: {sorted(missing)}",path,line)
     if missing:return
-    r.check(e["schema_version"]==1,"critical","EVT003",f"unsupported schema_version {e['schema_version']!r}",path,line)
+    r.check(e["schema_version"]==ENVELOPE_SCHEMA_VERSION,"critical","EVT003",f"unsupported schema_version {e['schema_version']!r}",path,line)
     r.check(e["event_type"] in EVENT_TYPES,"critical","EVT004",f"unknown event_type {e['event_type']!r}",path,line)
     r.check(isinstance(e["event_id"],str) and bool(EVENT_ID.match(e["event_id"])),"high","EVT005","event_id must be UTC timestamp plus 128-bit lowercase hex",path,line)
     r.check(isinstance(e["ts"],str) and bool(UTC.match(e["ts"])),"high","EVT006","ts must be UTC ISO-8601 ending Z",path,line)

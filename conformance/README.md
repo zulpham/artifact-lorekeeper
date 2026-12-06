@@ -17,7 +17,12 @@ not a product.
 conformance/
   README.md               this file
   schemas/
-    event.schema.json     journal event envelope + the exact 26-value
+    event-registry.json   machine-readable source of truth for the
+                          journal contract (generation-1 profile plus
+                          the generation-2 writer_migration addition)
+    registry.py           registry loader, registry field gate, and
+                          registry/schema alignment checker
+    event.schema.json     journal event envelope + the registry-governed
                           event_type enum + per-type payload shapes
                           (incl. success-only remote_verify, and the
                           optional `origin` field on `create` with enum
@@ -63,6 +68,8 @@ conformance/
     test_g5_shared.py     G5 shared-archive properties
     test_sweep.py         sweep tests (pk-000413 section 5.7 scenarios)
                           + origin schema-sync tests
+    test_g6_registry.py   G6 Step 0 registry/schema/validator/replay
+                          alignment fixtures
 ```
 
 ## Running

@@ -1,0 +1,517 @@
+{
+  "registry_name": "artifact-lorekeeper-event-registry",
+  "registry_version": 1,
+  "journal_schema_version": 2,
+  "versioning": {
+    "journal_schema_version": "Contract generation for the journal event taxonomy. Generation 1 is the published 26-type contract; generation 2 adds writer_migration without changing the envelope serialization version or any generation-1 payload version.",
+    "envelope_schema_version": "Independent serialization-envelope version carried by each event in schema_version.",
+    "payload_version": "Independent per-event-type payload version. Every type in this registry is payload version 1.",
+    "catalog_record_schema_version": "Independent derived-record format version. Catalog records do not embed this version; it identifies catalog.schema.json as governed by this registry."
+  },
+  "envelope": {
+    "schema_version": 1,
+    "supported_schema_versions": [
+      1
+    ],
+    "required": [
+      "schema_version",
+      "event_id",
+      "ts",
+      "event_type",
+      "entity_id",
+      "author",
+      "evidence",
+      "payload"
+    ],
+    "properties": [
+      "author",
+      "entity_id",
+      "event_id",
+      "event_type",
+      "evidence",
+      "payload",
+      "schema_version",
+      "ts"
+    ]
+  },
+  "profiles": {
+    "1": {
+      "journal_schema_version": 1,
+      "status": "legacy",
+      "event_types": [
+        "initialize",
+        "policy_approve",
+        "create",
+        "update",
+        "access",
+        "checksum_backfill",
+        "refs_update",
+        "project_register",
+        "project_feature_upsert",
+        "project_card_update",
+        "project_close",
+        "transition_prepare",
+        "transition_commit",
+        "transition_source_removed",
+        "transition_fail",
+        "remote_verify",
+        "reheat",
+        "pin",
+        "unpin",
+        "audit_suspect",
+        "suspect_clear",
+        "supersede",
+        "intake_backlog",
+        "tombstone",
+        "operation_fail",
+        "checkpoint"
+      ],
+      "reader_rule": "A generation-1 reader accepts only these event types and must fail closed at writer_migration."
+    },
+    "2": {
+      "journal_schema_version": 2,
+      "status": "current",
+      "event_types": [
+        "initialize",
+        "policy_approve",
+        "create",
+        "update",
+        "access",
+        "checksum_backfill",
+        "refs_update",
+        "project_register",
+        "project_feature_upsert",
+        "project_card_update",
+        "project_close",
+        "transition_prepare",
+        "transition_commit",
+        "transition_source_removed",
+        "transition_fail",
+        "remote_verify",
+        "reheat",
+        "pin",
+        "unpin",
+        "audit_suspect",
+        "suspect_clear",
+        "supersede",
+        "intake_backlog",
+        "tombstone",
+        "operation_fail",
+        "checkpoint",
+        "writer_migration"
+      ],
+      "reader_rule": "A generation-2 reader accepts generation-1 and generation-2 event types under envelope schema_version 1."
+    }
+  },
+  "event_types": {
+    "initialize": {
+      "status": "active",
+      "introduced_journal_schema_version": 1,
+      "payload_version": 1,
+      "payload_schema": "#/definitions/p_initialize",
+      "required": [
+        "home",
+        "managed_zone_proposed"
+      ],
+      "optional": []
+    },
+    "policy_approve": {
+      "status": "active",
+      "introduced_journal_schema_version": 1,
+      "payload_version": 1,
+      "payload_schema": "#/definitions/p_policy_approve",
+      "required": [
+        "policy_sha256",
+        "managed_zone",
+        "approved_by"
+      ],
+      "optional": []
+    },
+    "create": {
+      "status": "active",
+      "introduced_journal_schema_version": 1,
+      "payload_version": 1,
+      "payload_schema": "#/definitions/p_create",
+      "required": [
+        "path",
+        "size",
+        "sha256",
+        "hash_status",
+        "summary",
+        "summary_evidence",
+        "refs",
+        "legacy"
+      ],
+      "optional": [
+        "origin"
+      ]
+    },
+    "update": {
+      "status": "active",
+      "introduced_journal_schema_version": 1,
+      "payload_version": 1,
+      "payload_schema": "#/definitions/p_update",
+      "required": [
+        "path",
+        "new_path",
+        "size",
+        "sha256",
+        "hash_status"
+      ],
+      "optional": [
+        "summary",
+        "summary_evidence"
+      ]
+    },
+    "access": {
+      "status": "active",
+      "introduced_journal_schema_version": 1,
+      "payload_version": 1,
+      "payload_schema": "#/definitions/p_access",
+      "required": [
+        "reason",
+        "sha256_at_read"
+      ],
+      "optional": []
+    },
+    "checksum_backfill": {
+      "status": "active",
+      "introduced_journal_schema_version": 1,
+      "payload_version": 1,
+      "payload_schema": "#/definitions/p_checksum_backfill",
+      "required": [
+        "sha256",
+        "size",
+        "result"
+      ],
+      "optional": []
+    },
+    "refs_update": {
+      "status": "active",
+      "introduced_journal_schema_version": 1,
+      "payload_version": 1,
+      "payload_schema": "#/definitions/p_refs_update",
+      "required": [
+        "add",
+        "remove"
+      ],
+      "optional": []
+    },
+    "project_register": {
+      "status": "active",
+      "introduced_journal_schema_version": 1,
+      "payload_version": 1,
+      "payload_schema": "#/definitions/p_project_register",
+      "required": [
+        "name",
+        "root",
+        "git_protected",
+        "scan_permission",
+        "stack",
+        "features"
+      ],
+      "optional": []
+    },
+    "project_feature_upsert": {
+      "status": "active",
+      "introduced_journal_schema_version": 1,
+      "payload_version": 1,
+      "payload_schema": "#/definitions/p_project_feature_upsert",
+      "required": [
+        "features"
+      ],
+      "optional": []
+    },
+    "project_card_update": {
+      "status": "active",
+      "introduced_journal_schema_version": 1,
+      "payload_version": 1,
+      "payload_schema": "#/definitions/p_project_card_update",
+      "required": [],
+      "optional": [
+        "git_protected",
+        "name",
+        "root_replace",
+        "scan_permission",
+        "stack_replace"
+      ]
+    },
+    "project_close": {
+      "status": "active",
+      "introduced_journal_schema_version": 1,
+      "payload_version": 1,
+      "payload_schema": "#/definitions/p_project_close",
+      "required": [
+        "inspected_scope"
+      ],
+      "optional": []
+    },
+    "transition_prepare": {
+      "status": "active",
+      "introduced_journal_schema_version": 1,
+      "payload_version": 1,
+      "payload_schema": "#/definitions/p_transition_prepare",
+      "required": [
+        "dry_run_id",
+        "items",
+        "temp_archive_path",
+        "final_archive_path",
+        "manifest_sha256",
+        "tool"
+      ],
+      "optional": []
+    },
+    "transition_commit": {
+      "status": "active",
+      "introduced_journal_schema_version": 1,
+      "payload_version": 1,
+      "payload_schema": "#/definitions/p_transition_commit",
+      "required": [
+        "dry_run_id",
+        "from_tier",
+        "to_tier",
+        "archive_path",
+        "archive_sha256",
+        "items"
+      ],
+      "optional": []
+    },
+    "transition_source_removed": {
+      "status": "active",
+      "introduced_journal_schema_version": 1,
+      "payload_version": 1,
+      "payload_schema": "#/definitions/p_transition_source_removed",
+      "required": [
+        "archive_path",
+        "removed_paths",
+        "items"
+      ],
+      "optional": []
+    },
+    "transition_fail": {
+      "status": "active",
+      "introduced_journal_schema_version": 1,
+      "payload_version": 1,
+      "payload_schema": "#/definitions/p_transition_fail",
+      "required": [
+        "dry_run_id",
+        "phase",
+        "reason",
+        "items"
+      ],
+      "optional": []
+    },
+    "remote_verify": {
+      "status": "active",
+      "introduced_journal_schema_version": 1,
+      "payload_version": 1,
+      "payload_schema": "#/definitions/p_remote_verify",
+      "required": [
+        "archive_path",
+        "remote_uri",
+        "remote_sha256",
+        "verified"
+      ],
+      "optional": []
+    },
+    "reheat": {
+      "status": "active",
+      "introduced_journal_schema_version": 1,
+      "payload_version": 1,
+      "payload_schema": "#/definitions/p_reheat",
+      "required": [
+        "from_tier",
+        "archive_path",
+        "restored_path",
+        "sha256",
+        "destination_overridden"
+      ],
+      "optional": []
+    },
+    "pin": {
+      "status": "active",
+      "introduced_journal_schema_version": 1,
+      "payload_version": 1,
+      "payload_schema": "#/definitions/p_reason",
+      "required": [
+        "reason"
+      ],
+      "optional": []
+    },
+    "unpin": {
+      "status": "active",
+      "introduced_journal_schema_version": 1,
+      "payload_version": 1,
+      "payload_schema": "#/definitions/p_reason",
+      "required": [
+        "reason"
+      ],
+      "optional": []
+    },
+    "audit_suspect": {
+      "status": "active",
+      "introduced_journal_schema_version": 1,
+      "payload_version": 1,
+      "payload_schema": "#/definitions/p_audit_suspect",
+      "required": [
+        "reason",
+        "observed_sha256",
+        "report_path"
+      ],
+      "optional": []
+    },
+    "suspect_clear": {
+      "status": "active",
+      "introduced_journal_schema_version": 1,
+      "payload_version": 1,
+      "payload_schema": "#/definitions/p_suspect_clear",
+      "required": [
+        "resolution_reason",
+        "verified_sha256",
+        "new_size",
+        "new_hash_status",
+        "approved_by"
+      ],
+      "optional": []
+    },
+    "supersede": {
+      "status": "active",
+      "introduced_journal_schema_version": 1,
+      "payload_version": 1,
+      "payload_schema": "#/definitions/p_supersede",
+      "required": [
+        "supersedes_event_id",
+        "corrected_payload"
+      ],
+      "optional": []
+    },
+    "intake_backlog": {
+      "status": "active",
+      "introduced_journal_schema_version": 1,
+      "payload_version": 1,
+      "payload_schema": "#/definitions/p_intake_backlog",
+      "required": [
+        "root",
+        "unprocessed_count",
+        "reason"
+      ],
+      "optional": []
+    },
+    "tombstone": {
+      "status": "active",
+      "introduced_journal_schema_version": 1,
+      "payload_version": 1,
+      "payload_schema": "#/definitions/p_tombstone",
+      "required": [
+        "reason",
+        "dry_run_id",
+        "removed_path"
+      ],
+      "optional": []
+    },
+    "operation_fail": {
+      "status": "active",
+      "introduced_journal_schema_version": 1,
+      "payload_version": 1,
+      "payload_schema": "#/definitions/p_operation_fail",
+      "required": [
+        "operation",
+        "reason"
+      ],
+      "optional": []
+    },
+    "checkpoint": {
+      "status": "active",
+      "introduced_journal_schema_version": 1,
+      "payload_version": 1,
+      "payload_schema": "#/definitions/p_checkpoint",
+      "required": [
+        "snapshot_path",
+        "catalog_sha256",
+        "up_to_event_id",
+        "up_to_line_number"
+      ],
+      "optional": []
+    },
+    "writer_migration": {
+      "status": "active",
+      "introduced_journal_schema_version": 2,
+      "payload_version": 1,
+      "payload_schema": "#/definitions/p_writer_migration",
+      "required": [
+        "from_journal_schema_version",
+        "to_journal_schema_version",
+        "prior_contract_version",
+        "registry_version",
+        "cli_name",
+        "cli_version",
+        "writer_mode",
+        "minimum_cli_version"
+      ],
+      "optional": [
+        "reason"
+      ],
+      "entity_id": "sys_journal"
+    }
+  },
+  "sidecar_payload": {
+    "required": [
+      "sidecar"
+    ],
+    "optional": [],
+    "rule": "A payload consisting solely of a sidecar reference substitutes for the direct payload of any event type; the referenced payload must satisfy that event type after resolution."
+  },
+  "catalog_record": {
+    "schema_version": 1,
+    "schema": "catalog.schema.json",
+    "required": [
+      "entity_id",
+      "kind",
+      "path_or_root",
+      "tier",
+      "temperature_inferred",
+      "last_activity_ts",
+      "pinned",
+      "trust_state",
+      "hash_status",
+      "sha256",
+      "size",
+      "summary",
+      "summary_evidence",
+      "refs",
+      "archive_path",
+      "deleted",
+      "last_event_id",
+      "author",
+      "updated_ts"
+    ],
+    "optional": [
+      "archive_member",
+      "features",
+      "git_protected",
+      "name",
+      "origin",
+      "scan_permission",
+      "source_removed",
+      "stack"
+    ],
+    "origin": {
+      "field": "origin",
+      "required": false,
+      "values": [
+        "born",
+        "swept",
+        "legacy"
+      ],
+      "applies_to": "artifact records only",
+      "authority": "This registry is the authoritative home for the origin definition first synchronized into the event and catalog schemas under ORIGIN-SCHEMA-SYNC.md."
+    }
+  },
+  "compatibility": {
+    "existing_journals": "Generation-1 journals remain valid without rewriting. Their events keep envelope schema_version 1 and payload version 1.",
+    "migration_event": "writer_migration is appended once at cutover by the CLI-owned writer. It changes no catalog record and is ignored as state by replay after validation.",
+    "older_reader_rule": "A reader that implements only journal generation 1 must stop replay before the first writer_migration line, mark the catalog incomplete_unsupported_schema, and block mutations; it must never skip the event or derive a complete catalog beyond it.",
+    "unknown_type_rule": "An event type absent from the current registry is unsupported and fail-closed at replay, not malformed.",
+    "unknown_envelope_rule": "An envelope schema_version other than 1 is unsupported and fail-closed at replay, not malformed."
+  }
+}
