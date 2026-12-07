@@ -484,8 +484,12 @@ def _fs_class(path):
                         fstype = parts[2]
     except OSError:
         pass
-    table = {"ext4": "supported", "xfs": "supported",
-             "apfs": "supported_target_untested",
+    # Classes follow pk-000415 section 7 as amended 2026-12-07:
+    # ext4 proven (Actions run 47823997910), APFS proven (run
+    # 47823233095), XFS claim revoked by the gaffer (no hosted test
+    # route exists), so xfs reports untested, never supported.
+    table = {"ext4": "supported", "xfs": "untested",
+             "apfs": "supported",
              "nfs": "reduced_durability", "nfs4": "reduced_durability",
              "smbfs": "reduced_durability", "cifs": "reduced_durability",
              "overlay": "untested"}
