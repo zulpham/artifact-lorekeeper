@@ -30,6 +30,8 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from schemas import registry as R  # noqa: E402
 from schemas import validate as V  # noqa: E402
 
+from . import failpoints as FP  # noqa: E402
+
 # The registry is the source of truth. EVENT_TYPES is the current
 # journal generation; LEGACY_EVENT_TYPES remains available for
 # generation-aware diagnostics and migration tests.
@@ -97,13 +99,33 @@ def fsync_dir(path):
         os.close(fd)
 
 
-def atomic_write(path, data_bytes):
+def atomic_write(path, data_bytes, fp_during=None, fp_after_fsync=None,
+                 fp_after_rename=None):
+    """Write ``data_bytes`` to ``path`` atomically: temp file in the
+    same directory, fsync, rename, directory fsync.
+
+    The ``fp_*`` arguments name D17 test-build failpoints
+    (pk-000415 2.4) at the three publication boundaries: during the
+    temp write, after the temp fsync but before the rename, and
+    after the rename but before the directory fsync. They are inert
+    unless the caller is running under the failpoint module's
+    test-build gate; production callers pass none."""
     tmp = f"{path}.tmp.{os.getpid()}.{random.randrange(1 << 30):x}"
     with open(tmp, "wb") as fh:
+        if fp_during and FP.armed(fp_during):
+            # Publish only a prefix of the temp file, then stop at
+            # the boundary: the kill lands mid-publication.
+            fh.write(data_bytes[: max(1, len(data_bytes) // 2)])
+            fh.flush()
+            FP.hit(fp_during)
         fh.write(data_bytes)
         fh.flush()
         os.fsync(fh.fileno())
+    if fp_after_fsync:
+        FP.hit(fp_after_fsync)
     os.rename(tmp, path)
+    if fp_after_rename:
+        FP.hit(fp_after_rename)
     fsync_dir(os.path.dirname(path) or ".")
 
 
@@ -255,15 +277,29 @@ class LibraryLock:
         except OSError:
             return "dead", None, None
         owner_path = os.path.join(self.lockdir, "owner.json")
-        if not os.path.exists(owner_path):
+        # Read the owner record with ONE open, never exists()+open:
+        # a holder's release (rmtree) can delete owner.json between
+        # the two calls, and the old code misread that teardown as
+        # a malformed/foreign lock and hard-blocked an innocent
+        # acquirer (caught by the G10 contention run, pk-000421).
+        # A vanished owner file is transient -- a fresh holder
+        # between mkdir and publication, or a release in flight --
+        # so the grace rule decides it, exactly like an absent one.
+        try:
+            with open(owner_path, "rb") as fh:
+                raw_owner = fh.read()
+        except FileNotFoundError:
             try:
                 age = time.time() - os.stat(self.lockdir).st_mtime
             except OSError:
                 return "dead", None, ino
             return ("dead", None, ino) if age > 5 else ("missing", None, ino)
-        if not os.path.exists(self.lockdir):
-            return "dead", None, ino
-        owner = self._read_owner()
+        except OSError:
+            return "blocked", None, ino
+        try:
+            owner = json.loads(raw_owner.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            return "blocked", None, ino
         if not isinstance(owner, dict):
             return "blocked", None, ino
         for field in ("lock_id", "pid", "hostname", "acquired_utc"):
@@ -524,7 +560,8 @@ class Library:
         if len(line.encode("utf-8")) + 1 > max_bytes:
             payload_bytes = dump_compact(payload).encode("utf-8")
             rel = f"sidecars/{event_id}.json"
-            atomic_write(os.path.join(self.home, rel), payload_bytes)
+            atomic_write(os.path.join(self.home, rel), payload_bytes,
+                         fp_during="append.during_sidecar_publication")
             event["payload"] = {"sidecar": {
                 "rel_path": rel, "sha256": sha256_bytes(payload_bytes)}}
             line = dump_compact(event)
@@ -536,24 +573,55 @@ class Library:
         if event_id in self._event_ids:
             raise ValueError(f"duplicate event_id {event_id}")
         data = (line + "\n").encode("utf-8")
+        # Truncated-tail seal. If the journal's last byte is not a
+        # newline, the tail is a truncated line left by a killed
+        # append (pk-000415 bound 2). Seal it with the newline that
+        # terminates it -- prepended to THIS append's own durable
+        # write, so the malformed bytes are preserved exactly as
+        # evidence and this event lands on its own line. Without
+        # the seal the new event would be glued onto the partial
+        # line and lost inside it: an accepted event destroyed by
+        # its own recovery path. Existing bytes are never modified.
+        # Decided here, while the caller holds the lock, by reading
+        # the final byte through a separate handle.
+        if os.path.exists(self.journal_path):
+            with open(self.journal_path, "rb") as fh:
+                fh.seek(0, os.SEEK_END)
+                if fh.tell() > 0:
+                    fh.seek(-1, os.SEEK_END)
+                    if fh.read(1) != b"\n":
+                        data = b"\n" + data
+        # D17 test-build failpoints on the append boundaries
+        # (pk-000415 2.2, bounds 1-5). Inert outside a test build.
+        FP.hit("append.before_open")
         fd = os.open(self.journal_path, os.O_WRONLY | os.O_APPEND)
         try:
             offset = os.lseek(fd, 0, os.SEEK_END)
+            if FP.armed("append.after_partial_write"):
+                # Land a strict prefix of the line, then stop: the
+                # kill leaves a truncated final journal line.
+                n = os.write(fd, data[: max(1, len(data) // 2)])
+                if n == 0:
+                    raise OSError("short write on journal append")
+                FP.hit("append.after_partial_write")
             written = 0
             while written < len(data):
                 n = os.write(fd, data[written:])
                 if n == 0:
                     raise OSError("short write on journal append")
                 written += n
+            FP.hit("append.after_write_before_fsync")
             os.fsync(fd)
         finally:
             os.close(fd)
+        FP.hit("append.after_fsync_before_verify")
         with open(self.journal_path, "rb") as fh:
             fh.seek(offset)
             back = fh.read(len(data))
         if json.loads(back.decode("utf-8"))["event_id"] != event_id:
             raise OSError("journal read-back verification failed")
         self._event_ids.add(event_id)
+        FP.hit("append.after_verify_before_rebuild")
         return event
 
     # ---------- replay / rebuild ----------
@@ -982,7 +1050,11 @@ class Library:
             state = self.replay(now=now)
         self._incomplete = state["incomplete"]
         catalog, malformed = self.catalog_bytes(state)
-        atomic_write(self.catalog_path, catalog)
+        atomic_write(
+            self.catalog_path, catalog,
+            fp_during="rebuild.during_catalog_write",
+            fp_after_fsync="rebuild.after_catalog_fsync_before_rename",
+            fp_after_rename="rebuild.after_rename_before_dir_fsync")
         atomic_write(self.malformed_path, malformed)
         return state
 
@@ -1029,6 +1101,7 @@ class Library:
         holds the lock (or accepts the race in tests). Returns the
         replay state."""
         state = self.rebuild_catalog(now=now)
+        FP.hit("rebuild.after_publication_before_projection")
         self.project_cards(state)
         return state
 

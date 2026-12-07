@@ -70,6 +70,24 @@ conformance/
                           + origin schema-sync tests
     test_g6_registry.py   G6 Step 0 registry/schema/validator/replay
                           alignment fixtures
+    test_g7_cli.py        G7 the v2 CLI (Release A stage 1) as a real
+                          subprocess: command surface, envelopes,
+                          persistent sweep cursor, search classes
+    test_g8_crash.py      G8 deterministic crash injection (D5 gate):
+                          subprocess controller, pipe-announced D17
+                          failpoints, SIGKILL at the ten append/
+                          rebuild bounds of pk-000415 2.2, recovery
+                          classification, negative controls
+    test_g9_lock.py       G9 the fourteen-scenario lock matrix
+                          (pk-000414 Step 3)
+    test_g10_contention.py  G10 1,000-operation multi-process
+                          contention + byte-identical rebuild (D5)
+    test_g11_shadow.py    G11 writer-preflight shadow exercise over
+                          fixture libraries + one synthetic library
+                          built from real documents (D2)
+    test_g12_migrate.py   G12 A6 writer migrate: cutover proof,
+                          generation-1 reader halt, half-state
+                          completion, idempotency
 ```
 
 ## Running

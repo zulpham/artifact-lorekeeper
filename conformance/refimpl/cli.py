@@ -14,25 +14,32 @@ postcondition check, and one structured JSON envelope on stdout:
 {result, operation, events, entities, risks, next_action, ...}.
 Agents never call append and rebuild separately.
 
-Release A scope (pk-000415 rows A1-A5, A7-A20). Deferred rows are
-NOT implemented and are named as such: A6 writer migrate (the cutover
-belongs to the D5 promotion gate; ``writer preflight`` here only
-reports readiness), A21 intake survey and A22 intake wave (the
-amnesty protocol is its own workflow), A23 checkpoint write (an
-optimization; replay stays correct without it). Releases B/C/D are
-refused by the capability table below, per D6/D11.
+Release A scope (pk-000415 rows A1-A20). Deferred rows are
+NOT implemented and are named as such: A21 intake survey and A22
+intake wave (the amnesty protocol is its own workflow), A23
+checkpoint write (an optimization; replay stays correct without
+it). Releases B/C/D are refused by the capability table below,
+per D6/D11. A6 writer migrate arrived with the stage-2 promotion
+gate: it is authorized only on a clean writer preflight (the
+shadow), and it authenticates the policy ``writer`` field through
+the ``writer_migration`` event (see ``activation``).
 
 Capability gates (D11) in this contract generation: the published
 policy object carries exactly its specified fields, so gates are
 enforced as (a) the spec's activation gate -- policy ACTIVE *and* a
 ``policy_approve`` event whose recorded sha256 matches the current
-policy bytes -- plus (b) this CLI's release-stage capability table.
-Policy-carried capability/writer fields arrive with the cutover work,
-not by quietly extending the canonical policy object here.
+policy bytes (post-cutover: the bytes with the ``writer`` field
+removed, the field itself authenticated by its migration event)
+-- plus (b) this CLI's release-stage capability table.
 
-Failpoints (D17): this build introduces NO failpoint hooks.
-``doctor`` reports foreign LOREKEEPER_FAILPOINT* environment
-variables loudly; this build ignores them.
+Failpoints (D17): this build carries failpoint hooks ONLY behind
+the explicit test-build gate (``refimpl.failpoints``:
+``ARTIFACT_LOREKEEPER_TEST_BUILD=1`` plus a named
+``LOREKEEPER_FAILPOINT``). In a default build every hook is inert
+and the durable-write paths are byte-identical to a hookless
+build. ``doctor`` reports loudly in both directions: foreign
+failpoint variables in a non-test build are a finding, and armed
+hooks under a test build are announced as ACTIVE.
 """
 
 import argparse
@@ -46,13 +53,14 @@ from datetime import datetime, timezone
 from .core import (BlockedError, DEFAULT_POLICY, Library, atomic_write,
                    dump_compact, fsync_dir, iso, sha256_bytes,
                    sha256_file)
+from . import failpoints as FP
 from . import search as search_mod
 from . import sweep as sweep_mod
 from . import vocabulary as vocab_mod
 from schemas import registry as R
 
 CLI_NAME = "artifact-lorekeeper"
-CLI_VERSION = "2.0.0-a1"
+CLI_VERSION = "2.0.0-a2"
 
 # D11 capability table for this release stage (D6): Release A
 # capabilities are on; B (audit), C (warm/cold), D (frozen/deletion)
@@ -133,6 +141,8 @@ def activation(lib):
         current_sha = lib.policy_sha256()
     except OSError:
         return out
+    recorded_sha = None
+    migration = None
     for raw in lib._read_journal_lines():
         try:
             obj = json.loads(raw.decode("utf-8"))
@@ -140,16 +150,65 @@ def activation(lib):
             continue
         if not isinstance(obj, dict):
             continue
-        if obj.get("event_type") != "policy_approve":
-            continue
         pay = obj.get("payload") or {}
-        if isinstance(pay, dict) and pay.get("policy_sha256") == \
-                current_sha and pay.get("managed_zone") == \
-                out["policy"].get("managed_zone"):
-            out["approve_bound"] = True
-            break
+        if not isinstance(pay, dict):
+            continue
+        if obj.get("event_type") == "policy_approve":
+            recorded_sha = pay.get("policy_sha256")
+            if pay.get("policy_sha256") == current_sha and \
+                    pay.get("managed_zone") == \
+                    out["policy"].get("managed_zone"):
+                out["approve_bound"] = True
+        elif obj.get("event_type") == "writer_migration":
+            migration = pay
+    if not out["approve_bound"]:
+        out["approve_bound"] = _migrated_binding(
+            lib, out["policy"], recorded_sha, migration)
     out["active"] = out["approve_bound"]
     return out
+
+
+def _version_tuple(text):
+    nums = []
+    for part in str(text or "").replace("-", ".").split("."):
+        if part.isdigit():
+            nums.append(int(part))
+        else:
+            break
+    return tuple(nums)
+
+
+def _migrated_binding(lib, policy, recorded_sha, migration):
+    """Post-cutover activation binding (pk-000415 row A6).
+
+    Once ``writer migrate`` has run, the policy bytes legitimately
+    differ from the bytes the user approved: the ``writer`` field
+    was added by the cutover. The approval binding is therefore
+    verified against the canonical policy bytes with the ``writer``
+    field removed, and the field itself is authenticated by the
+    ``writer_migration`` event: its recorded mode and minimum
+    version must equal the field's, and this build must satisfy
+    the minimum. Anything else leaves the library unbound."""
+    writer = (policy or {}).get("writer")
+    if not isinstance(writer, dict) \
+            or writer.get("mode") != "cli_required":
+        return False
+    if not isinstance(migration, dict):
+        return False
+    if migration.get("writer_mode") != "cli_required":
+        return False
+    if migration.get("minimum_cli_version") != \
+            writer.get("minimum_version"):
+        return False
+    if _version_tuple(writer.get("minimum_version")) > \
+            _version_tuple(CLI_VERSION):
+        return False
+    if recorded_sha is None:
+        return False
+    stripped = {k: v for k, v in policy.items() if k != "writer"}
+    canon = (json.dumps(stripped, indent=1, sort_keys=True) + "\n") \
+        .encode("utf-8")
+    return sha256_bytes(canon) == recorded_sha
 
 
 def require_initialized(lib, operation):
@@ -211,6 +270,7 @@ def transact(lib, operation, body, gate=None):
                 next_action="doctor")
         out = body(lib, state)
         state2 = lib.rebuild_catalog()
+        FP.hit("rebuild.after_publication_before_projection")
         if state2["incomplete"]:
             return envelope(
                 "blocked", operation, events=out.get("events", []),
@@ -547,23 +607,32 @@ def cmd_doctor(lib, args):
           if fs_class == "refused" else None)
 
     fps = failpoints_active()
-    if fps and not test_build():
+    if FP.hooks_active():
+        check("failpoints", "violation",
+              "FAILPOINT HOOKS ACTIVE (test build): "
+              "LOREKEEPER_FAILPOINT=" + str(FP.named())
+              + " is ARMED; this process will halt at that boundary "
+                "and wait to be killed. Never run this build "
+                "against a production library (D17)",
+              classification="BLOCKED_REQUIRES_OPERATOR")
+    elif fps and not test_build():
         check("failpoints", "violation",
               "FAILPOINT ENVIRONMENT DETECTED: " + ", ".join(fps)
-              + " -- this is not a test build and this build carries "
-                "no failpoint hooks (D17); the variables are ignored "
-                "here, but their presence in a production environment "
-                "is a finding, not a detail",
+              + " -- this is not a test build, so the failpoint "
+                "hooks are inert and the variables are ignored "
+                "here, but their presence in a production "
+                "environment is a finding, not a detail (D17)",
               classification="BLOCKED_REQUIRES_OPERATOR")
     elif fps:
         check("failpoints", "ok",
               "test build; failpoint variables present: "
               + ", ".join(fps)
-              + " (this build still carries no failpoint hooks)")
+              + " (no boundary is armed for this process)")
     else:
         check("failpoints", "ok",
-              "no failpoint environment variables; this build carries "
-              "no failpoint hooks (D17)")
+              "no failpoint environment variables; failpoint hooks "
+              "exist only behind the test-build gate and are inert "
+              "in this build (D17)")
 
     sw_state = sweep_mod.load_sweep_state(lib)
     check("sweep_state",
@@ -660,6 +729,144 @@ def cmd_writer_preflight(lib, args):
                        "library exactly as the writer would and "
                        "reports; it writes nothing and migrates "
                        "nothing"})
+
+
+def cmd_writer_migrate(lib, args):
+    """A6 writer migrate: the cutover (pk-000415 row A6, D2).
+
+    Authorized only on a clean shadow: registry alignment holds and
+    the journal replays completely. Writes the policy ``writer``
+    field first (atomic), then appends the ``writer_migration``
+    event (registry generation 2), then rebuilds. Idempotent: a
+    completed migration replays as a no-op success, and either
+    half-state (field without event, event without field) is
+    completed rather than duplicated."""
+    require_initialized(lib, "writer migrate")
+    registry = R.load_registry()
+    generation_found = 1
+    have_migration = False
+    recorded_sha = None
+    for raw in lib._read_journal_lines():
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if not isinstance(obj, dict):
+            continue
+        pay = obj.get("payload") or {}
+        if obj.get("event_type") == "writer_migration":
+            generation_found = 2
+            have_migration = True
+        elif obj.get("event_type") == "policy_approve" \
+                and isinstance(pay, dict):
+            recorded_sha = pay.get("policy_sha256")
+    act = activation(lib)
+    if not act["active"]:
+        # The one legitimate inactive state for this command is
+        # migrate's own half-state (pk-000415 A6): the writer field
+        # was written but the migration event was not -- exactly
+        # what a kill at writer.after_policy_write_before_append
+        # leaves. It is recognizable because stripping the field
+        # restores the approval binding, and it is completed here
+        # rather than blocked forever. Every other inactive state
+        # is refused as usual.
+        policy0 = act["policy"] or {}
+        writer0 = policy0.get("writer")
+        half_state = (
+            act["policy_status"] == "ACTIVE"
+            and isinstance(writer0, dict)
+            and writer0.get("mode") == "cli_required"
+            and not have_migration
+            and recorded_sha is not None
+            and sha256_bytes(
+                (json.dumps(
+                    {k: v for k, v in policy0.items()
+                     if k != "writer"},
+                    indent=1, sort_keys=True) + "\n").encode("utf-8"))
+            == recorded_sha)
+        if not half_state:
+            raise CliBlocked(
+                ["setup is incomplete and policy approval is "
+                 f"pending (policy_status={act['policy_status']}, "
+                 f"approve_bound={act['approve_bound']})"],
+                next_action="policy approve")
+    alignment = R.check_schema_alignment()
+    state = lib.replay()
+    if alignment or state["incomplete"]:
+        findings = ["registry/schema alignment fails: "
+                    + "; ".join(alignment)] if alignment else []
+        if state["incomplete"]:
+            findings.append(
+                f"journal replay stops at line "
+                f"{state['unsupported_at']} "
+                "(incomplete_unsupported_schema)")
+        raise CliBlocked(
+            ["writer migrate requires a clean writer preflight: "
+             + "; ".join(findings)], next_action="writer preflight")
+    policy = act["policy"] or {}
+    writer = policy.get("writer")
+    if have_migration and isinstance(writer, dict) and \
+            writer.get("mode") == "cli_required":
+        return envelope(
+            "completed", "writer migrate", events=[],
+            risks=["already migrated; no event appended "
+                   "(idempotent)"],
+            **{"writer": writer,
+               "prior_contract_version": generation_found,
+               "cli_version": CLI_VERSION})
+    events = []
+    with lib.lock():
+        state = lib.replay()
+        if state["incomplete"]:
+            return envelope(
+                "blocked", "writer migrate",
+                risks=["catalog incomplete_unsupported_schema; "
+                       "mutation blocked"], next_action="doctor")
+        policy = lib.policy()
+        writer = policy.get("writer")
+        field_written = isinstance(writer, dict) and \
+            writer.get("mode") == "cli_required"
+        if not field_written:
+            writer = {"mode": "cli_required",
+                      "minimum_version": CLI_VERSION}
+            policy["writer"] = writer
+            atomic_write(
+                lib.policy_path,
+                (json.dumps(policy, indent=1, sort_keys=True) + "\n")
+                .encode("utf-8"))
+            FP.hit("writer.after_policy_write_before_append")
+        if not have_migration:
+            payload = {
+                "from_journal_schema_version": 1,
+                "to_journal_schema_version":
+                    registry["journal_schema_version"],
+                "prior_contract_version":
+                    f"generation {generation_found} "
+                    "(published contract)",
+                "registry_version": registry["registry_version"],
+                "cli_name": CLI_NAME,
+                "cli_version": CLI_VERSION,
+                "writer_mode": "cli_required",
+                "minimum_cli_version": CLI_VERSION,
+            }
+            if getattr(args, "reason", None):
+                payload["reason"] = args.reason[:200]
+            ev = lib._append_unlocked("writer_migration",
+                                      "sys_journal", payload)
+            events.append(ev["event_id"])
+        FP.hit("writer.after_append_before_rebuild")
+        state2 = lib.rebuild_catalog()
+        if state2["incomplete"]:
+            return envelope(
+                "blocked", "writer migrate", events=events,
+                risks=["rebuild derived an incomplete catalog "
+                       "after migration"],
+                next_action="doctor")
+    return envelope(
+        "completed", "writer migrate", events=events,
+        **{"writer": writer,
+           "prior_contract_version": generation_found,
+           "cli_version": CLI_VERSION})
 
 
 # ---------------------------------------------------------------------
@@ -1302,6 +1509,8 @@ def build_parser():
     sp = sub.add_parser("writer")
     psub = sp.add_subparsers(dest="writer_command", required=True)
     psub.add_parser("preflight")
+    sp2 = psub.add_parser("migrate")
+    sp2.add_argument("--reason", default=None)
 
     sp = sub.add_parser("sweep")
     sp.add_argument("--stability-interval", type=float, default=None)
@@ -1396,6 +1605,8 @@ def dispatch(lib, args):
     if cmd == "doctor":
         return cmd_doctor(lib, args)
     if cmd == "writer":
+        if args.writer_command == "migrate":
+            return cmd_writer_migrate(lib, args)
         return cmd_writer_preflight(lib, args)
     if cmd == "sweep":
         return cmd_sweep(lib, args)
