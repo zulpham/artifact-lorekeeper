@@ -15,8 +15,12 @@
 # lives on APFS.
 #
 # macOS proof details (do not copy the ext4 proof blindly):
-# - macOS has no `df -T`. The authority here is `stat -f %Sf`,
-#   which reports the filesystem type name directly ("apfs").
+# - macOS has no `df -T`, and `stat -f %Sf` is NOT the filesystem
+#   type here: on run 47815838173 it printed "-" while df showed the
+#   workspace on /dev/disk2s5 at /System/Volumes/Data. The authority
+#   is the mount table: the entry for the workspace's mount point
+#   names the filesystem directly, e.g.
+#   "/dev/disk2s5 on /System/Volumes/Data (apfs, local, ...)".
 # - Known CLI limitation, stated so the run is read honestly: the
 #   CLI's own `_fs_class` reads /proc/mounts, which does not exist on
 #   macOS, so `doctor` reports the filesystem class as "unknown"
@@ -58,11 +62,15 @@ jobs:
           set -euo pipefail
           mkdir -p "$TMPDIR"
           df -h "$GITHUB_WORKSPACE" "$TMPDIR"
-          # stat -f %Sf is the authority on macOS (no df -T here):
-          # it reports the filesystem type name directly, "apfs".
-          fs="$(stat -f %Sf "$GITHUB_WORKSPACE")"
-          echo "workspace filesystem per stat -f %Sf: $fs"
-          [ "$fs" = apfs ]
+          # The mount table is the authority on macOS. stat -f %Sf
+          # printed "-" on run 47815838173 (it is not the fs type);
+          # stat -f %T is printed below for the record only.
+          stat -f %T "$GITHUB_WORKSPACE" || true
+          mp="$(df "$GITHUB_WORKSPACE" | awk 'NR==2 {print $NF}')"
+          echo "workspace mount point: $mp"
+          line="$(mount | awk -v mp="$mp" '$2 == "on" && $3 == mp')"
+          echo "mount entry: $line"
+          echo "$line" | grep -q '(apfs,'
 
       - name: Run D5 gate battery (G8, G9, G10, G12)
         working-directory: conformance
