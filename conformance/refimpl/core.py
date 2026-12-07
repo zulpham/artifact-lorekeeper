@@ -20,6 +20,7 @@ import re
 import shutil
 import socket
 import string
+import subprocess
 import sys
 import tarfile
 import time
@@ -145,7 +146,27 @@ def process_start_id(pid):
         rest = data.rsplit(")", 1)[1].split()
         return rest[19]  # field 22 overall => index 19 after comm+state
     except (OSError, IndexError):
-        return None
+        pass
+    if sys.platform == "darwin":
+        # macOS has no /proc (pk-000421 v1.2: G9 test_04 failed there
+        # because this function returned None and the pid-reuse check
+        # was skipped). ps lstart is the Darwin start-time source;
+        # writer and checker both read it through this function, so
+        # the string form is consistent on one machine. Granularity
+        # is seconds, not clock ticks: two processes started within
+        # the same second under a recycled pid compare equal, which
+        # narrows discrimination but never misclassifies a live owner
+        # as dead. Any failure returns None, skipping the check and
+        # keeping the lock fail-closed, as before.
+        try:
+            out = subprocess.run(
+                ["ps", "-p", str(pid), "-o", "lstart="],
+                capture_output=True, text=True, timeout=5)
+            value = " ".join(out.stdout.split())
+            return value or None
+        except (OSError, subprocess.SubprocessError):
+            return None
+    return None
 
 
 def pid_alive(pid):
