@@ -1,0 +1,65 @@
+# D5 promotion-gate evidence battery on a genuine ext4 mount.
+#
+# Why this exists (pk-000421): the D5 gate passed 8/9 on the build
+# machine; item (g) — filesystem coverage — FAILED because that machine
+# has no ext4 mount (no loop device, no FUSE ext) and all evidence ran
+# on tmpfs/btrfs. The gate requires the G8/G10 matrix on a real ext4
+# mount before production cutover can be authorised.
+#
+# GitHub-hosted ubuntu-24.04 runners mount /, $GITHUB_WORKSPACE and
+# $RUNNER_TEMP on /dev/root, ext4. This workflow proves that first
+# (df -T + stat, failing the job unless the workspace is ext4), then
+# runs the filesystem-sensitive D5 battery — G8 crash injection, G9
+# lock matrix, G10 1,000-operation contention + byte-identical rebuild,
+# G12 A6 writer migrate — with TMPDIR inside the verified ext4
+# workspace, so every fixture library lives on ext4.
+#
+# G11 shadow is deliberately excluded: it exercises the maintainer's
+# real library at ~/workspace/perpustakaan, which does not exist on a
+# runner. It stays a local exercise.
+#
+# Trigger: manual only (workflow_dispatch). No push/PR trigger, so this
+# never runs as a side effect of another change. Public-repo Actions
+# minutes are free; the first run also confirms Actions is enabled
+# on this repository.
+name: D5 gate evidence — ext4
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ext4-battery:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      TMPDIR: ${{ github.workspace }}/.ci-tmp
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4 # 11d5960a326750d5838078e36cf38b85af677262
+
+      - name: Prove the workspace is ext4
+        run: |
+          set -euo pipefail
+          mkdir -p "$TMPDIR"
+          df -T "$GITHUB_WORKSPACE" "$TMPDIR"
+          fs="$(stat -f -c %T "$GITHUB_WORKSPACE")"
+          echo "workspace filesystem: $fs"
+          [ "$fs" = ext4 ]
+
+      - name: Run D5 gate battery (G8, G9, G10, G12)
+        working-directory: conformance
+        run: |
+          set -euo pipefail
+          python3 --version
+          python3 -m unittest tests.test_g8_crash tests.test_g9_lock tests.test_g10_contention tests.test_g12_migrate -v 2>&1 | tee "$GITHUB_WORKSPACE/.ci-tmp/gate-battery.log"
+
+      - name: Upload evidence log
+        if: always()
+        uses: actions/upload-artifact@v4 # ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: d5-gate-ext4-evidence
+          path: .ci-tmp/gate-battery.log
+          retention-days: 90
