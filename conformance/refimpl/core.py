@@ -1,9 +1,14 @@
 """Reference implementation of the artifact-lorekeeper SKILL.md v9 core mechanics.
 
-Python standard library only. This is a test harness for the frozen
-specification, not a product: git shard protection, bounded scans, and
-output-contract formatting are out of scope; the journal/lock/rebuild/
-dry-run/transition machinery is implemented faithfully.
+Python standard library only. Born as the test harness for the frozen
+specification; as of artifact-lorekeeper v2 Release A (pk-000414 D1)
+this package is PROMOTED IN PLACE to the library core of the CLI
+(``refimpl.cli``, launched by ``scripts/artifact-lorekeeper``) -- there
+is exactly one journal/lock/replay implementation, and it lives here.
+The frozen-spec conformance surface is unchanged: ``Library.rebuild()``
+keeps its v9 composite semantics (pure catalog rebuild + card
+projection) for the suite, while the CLI composes ``rebuild_catalog()``
+and ``project_cards()`` explicitly per D13.
 """
 
 import base64
@@ -462,6 +467,17 @@ class Library:
 
     # ---------- journal append ----------
 
+    def _max_event_bytes(self):
+        """Event byte cap, tolerating a not-yet-written policy file.
+
+        SKILL.md First run appends ``initialize`` BEFORE ``policy.json``
+        exists, so the append path must fall back to the first-run
+        default instead of failing on the missing file."""
+        try:
+            return self.policy()["max_event_bytes"]
+        except (OSError, ValueError, KeyError):
+            return DEFAULT_POLICY["max_event_bytes"]
+
     def _new_event_id(self, dt):
         return f"{iso_compact(dt)}-{self.rng.getrandbits(128):032x}"
 
@@ -504,7 +520,7 @@ class Library:
             "payload": payload,
         }
         line = dump_compact(event)
-        max_bytes = self.policy()["max_event_bytes"]
+        max_bytes = self._max_event_bytes()
         if len(line.encode("utf-8")) + 1 > max_bytes:
             payload_bytes = dump_compact(payload).encode("utf-8")
             rel = f"sidecars/{event_id}.json"
@@ -928,12 +944,11 @@ class Library:
             return "Cold"
         return "Frozen"
 
-    def rebuild(self, now=None):
-        """Rebuild catalog.jsonl + malformed_lines.jsonl + project cards
-        from a pure replay. Caller holds the lock (or accepts the race in
-        tests). Returns the replay state."""
-        state = self.replay(now=now)
-        self._incomplete = state["incomplete"]
+    def catalog_bytes(self, state):
+        """Serialize the derived catalog and malformed report for a
+        replay state, byte-exactly as ``rebuild_catalog`` writes them.
+        Pure: no filesystem access, so callers (manifest) can hash the
+        derived catalog without writing it."""
         meta = {"catalog_status": ("incomplete_unsupported_schema"
                                    if state["incomplete"] else "ok")}
         if state["incomplete"]:
@@ -951,22 +966,70 @@ class Library:
                 # optional in catalog.schema.json, so omit, never null.
                 out.pop("origin", None)
             lines.append(dump_compact(out))
-        atomic_write(self.catalog_path,
-                     ("\n".join(lines) + "\n").encode("utf-8"))
+        catalog = ("\n".join(lines) + "\n").encode("utf-8")
         mlines = [dump_compact(m) for m in state["malformed"]]
-        atomic_write(self.malformed_path,
-                     (("\n".join(mlines) + "\n") if mlines else "")
-                     .encode("utf-8"))
-        for eid, rec in state["records"].items():
-            if rec["kind"] == "project" and rec["path_or_root"]:
-                shard = os.path.join(rec["path_or_root"], ".artifact-lorekeeper")
-                if os.path.isdir(rec["path_or_root"]):
-                    os.makedirs(shard, exist_ok=True)
-                    card = {k: rec.get(k) for k in (
-                        "entity_id", "name", "git_protected",
-                        "scan_permission", "stack", "features")}
-                    atomic_write(os.path.join(shard, "card.json"),
-                                 (dump_compact(card) + "\n").encode("utf-8"))
+        malformed = (("\n".join(mlines) + "\n") if mlines else "") \
+            .encode("utf-8")
+        return catalog, malformed
+
+    def rebuild_catalog(self, now=None, state=None):
+        """PURE rebuild (pk-000414 D13): journal -> catalog.jsonl +
+        malformed_lines.jsonl only. Never writes project cards and
+        never touches any project, so it cannot fail because a project
+        is unreachable. Caller holds the lock. Returns the replay
+        state."""
+        if state is None:
+            state = self.replay(now=now)
+        self._incomplete = state["incomplete"]
+        catalog, malformed = self.catalog_bytes(state)
+        atomic_write(self.catalog_path, catalog)
+        atomic_write(self.malformed_path, malformed)
+        return state
+
+    def project_cards(self, state=None, now=None, only=None):
+        """Best-effort projection (D13): refresh project card shards
+        from a replay state. Returns (refreshed, debt) where debt lists
+        {"project", "reason"} for every project whose shard could not
+        be written; a debt entry never raises and never contaminates
+        the catalog rebuild."""
+        if state is None:
+            state = self.replay(now=now)
+        refreshed, debt = [], []
+        for eid in sorted(state["records"]):
+            rec = state["records"][eid]
+            if rec["kind"] != "project" or not rec["path_or_root"]:
+                continue
+            if only is not None and eid not in only:
+                continue
+            root = rec["path_or_root"]
+            try:
+                if not os.path.isdir(root):
+                    debt.append({"project": eid,
+                                 "reason": "root_unavailable"})
+                    continue
+                shard = os.path.join(root, ".artifact-lorekeeper")
+                os.makedirs(shard, exist_ok=True)
+                card = {k: rec.get(k) for k in (
+                    "entity_id", "name", "git_protected",
+                    "scan_permission", "stack", "features")}
+                atomic_write(os.path.join(shard, "card.json"),
+                             (dump_compact(card) + "\n").encode("utf-8"))
+                refreshed.append(eid)
+            except OSError as exc:
+                debt.append({"project": eid,
+                             "reason": f"os_error: {exc}"})
+        return refreshed, debt
+
+    def rebuild(self, now=None):
+        """Legacy v9 composite retained for the frozen conformance
+        suite: pure catalog rebuild + card projection in one call.
+        The v2 CLI composes ``rebuild_catalog()`` and
+        ``project_cards()`` explicitly (D13); this wrapper preserves
+        the exact behaviour the suite was written against. Caller
+        holds the lock (or accepts the race in tests). Returns the
+        replay state."""
+        state = self.rebuild_catalog(now=now)
+        self.project_cards(state)
         return state
 
     def write_checkpoint(self):

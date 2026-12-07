@@ -5,3 +5,5 @@ from .core import (  # noqa: F401
 )
 from . import lifecycle  # noqa: F401
 from . import sweep  # noqa: F401
+from . import vocabulary  # noqa: F401
+from . import search  # noqa: F401

@@ -53,7 +53,11 @@ Deliberate readings where the spec leaves the mechanism open:
 - Rotation is an in-memory cursor on the Library instance
   (``lib._sweep_cursor``): consecutive sweeps start after the last path
   scanned, wrapping to the start, so a truncated sweep's tail is
-  covered by the next sweep.
+  covered by the next sweep. The v2 CLI wraps this with
+  ``run_sweep_persistent`` below, which stores the cursor in the
+  derived ``sweep-state.json`` file so rotation survives process
+  boundaries (pk-000415 K-3, pk-000414 D7); the in-memory behaviour of
+  ``run_sweep`` itself is unchanged.
 """
 
 import json
@@ -184,10 +188,12 @@ def _scan_zone(zone, policy, cursor):
     """Ordered candidate files under the zone, honouring exclusions,
     depth, containment, and scan limits.
 
-    Returns (files, partial, unscanned_tail, excluded_count). ``files``
-    is rotated to start after ``cursor`` (None: path order from the
-    start) and truncated at ``scan_limits``; ``partial`` is True when a
-    limit truncated the scan.
+    Returns (files, partial, unscanned_tail, excluded_count,
+    limit_hit). ``files`` is rotated to start after ``cursor`` (None:
+    path order from the start) and truncated at ``scan_limits``;
+    ``partial`` is True when a limit truncated the scan, and
+    ``limit_hit`` names the first limit that truncated it
+    (``max_files`` | ``max_bytes`` | ``max_seconds`` | None).
     """
     limits = policy.get("scan_limits") or {}
     max_depth = limits.get("max_depth", 8)
@@ -231,18 +237,28 @@ def _scan_zone(zone, policy, cursor):
         found = found[idx + 1:] + found[:idx + 1]
     total_bytes = 0
     kept, tail = [], []
+    limit_hit = None
     for path in found:
         try:
             size = os.path.getsize(path)
         except OSError:
             continue
-        if len(kept) >= max_files or total_bytes + size > max_bytes:
+        if len(kept) >= max_files:
             tail.append(path)
+            if limit_hit is None:
+                limit_hit = "max_files"
+            continue
+        if total_bytes + size > max_bytes:
+            tail.append(path)
+            if limit_hit is None:
+                limit_hit = "max_bytes"
             continue
         kept.append(path)
         total_bytes += size
+    if time_limit_hit and limit_hit is None:
+        limit_hit = "max_seconds"
     partial = bool(tail) or time_limit_hit
-    return kept, partial, tail, excluded
+    return kept, partial, tail, excluded, limit_hit
 
 
 def _drift_qualifies(lib, events, entity_id, baseline_sha256):
@@ -261,7 +277,7 @@ def _drift_qualifies(lib, events, entity_id, baseline_sha256):
 
 
 def run_sweep(lib, now=None, stability_interval=DEFAULT_STABILITY_INTERVAL,
-              on_first_size_read=None):
+              on_first_size_read=None, pure_rebuild=False):
     """Run one reconciliation sweep. Returns a report dict.
 
     The whole sweep runs under the library lock; journal appends use
@@ -270,6 +286,13 @@ def run_sweep(lib, now=None, stability_interval=DEFAULT_STABILITY_INTERVAL,
     (``ran`` is False). No findings means no report is *presented* by a
     caller -- this function always returns its report dict so callers
     and tests can inspect it; presenting it follows spec item 9.
+
+    ``pure_rebuild`` selects the closing rebuild: False keeps the v9
+    composite ``Library.rebuild()`` (catalog + card projection) the
+    frozen suite was written against; True closes with the pure
+    ``Library.rebuild_catalog()`` (pk-000414 D13), which is what the
+    v2 CLI uses -- projection is a separate step there, never part of
+    a sweep.
     """
     now = now or _now()
     if not lib.is_active():
@@ -278,14 +301,16 @@ def run_sweep(lib, now=None, stability_interval=DEFAULT_STABILITY_INTERVAL,
                 "skipped_unstable": [], "intake_deferred": [],
                 "partial": False, "unscanned_tail": [],
                 "trigger_orphans": 0, "trigger_orphan_rate": 0.0,
-                "unswept_orphan_backlog": 0}
+                "unswept_orphan_backlog": 0, "limit_hit": None,
+                "excluded": 0}
     policy = lib.policy()
     zone = policy.get("managed_zone")
     report = {"ran": True, "reason": None, "scanned": 0, "created": [],
               "updated": [], "suspect": [], "skipped_unstable": [],
               "intake_deferred": [], "partial": False,
               "unscanned_tail": [], "trigger_orphans": 0,
-              "trigger_orphan_rate": 0.0, "unswept_orphan_backlog": 0}
+              "trigger_orphan_rate": 0.0, "unswept_orphan_backlog": 0,
+              "limit_hit": None, "excluded": 0}
     if not zone or not os.path.isdir(zone):
         report["partial"] = True
         return report
@@ -301,9 +326,11 @@ def run_sweep(lib, now=None, stability_interval=DEFAULT_STABILITY_INTERVAL,
             if rec.get("kind") == "artifact" and rec.get("path_or_root"):
                 by_path.setdefault(rec["path_or_root"], []).append(
                     (eid, rec))
-        files, partial, tail, _excluded = _scan_zone(
+        files, partial, tail, excluded, limit_hit = _scan_zone(
             zone, policy, getattr(lib, "_sweep_cursor", None))
         report["partial"] = partial
+        report["limit_hit"] = limit_hit
+        report["excluded"] = excluded
         report["unscanned_tail"] = tail
         hash_cap = policy.get("hash_cap_bytes", 104857600)
         for path in files:
@@ -414,7 +441,10 @@ def run_sweep(lib, now=None, stability_interval=DEFAULT_STABILITY_INTERVAL,
                  "report_path": None},
                 evidence="read", ts=now)
             report["suspect"].append(ev["event_id"])
-        lib.rebuild(now=now)
+        if pure_rebuild:
+            lib.rebuild_catalog(now=now)
+        else:
+            lib.rebuild(now=now)
     scanned = report["scanned"]
     report["trigger_orphan_rate"] = (
         report["trigger_orphans"] / scanned if scanned else 0.0)
@@ -465,3 +495,96 @@ def discover(lib, query, now=None, stability_interval=DEFAULT_STABILITY_INTERVAL
     coverage = (f"Coverage: searched {total} cataloged artifacts "
                 f"({suspect} suspect entries excluded)")
     return {"matches": matches, "coverage": coverage, "sweep": sweep_report}
+
+
+# ---------------------------------------------------------------------
+# Persistent rotation state (pk-000415 K-3, pk-000414 D7)
+#
+# The CLI is one process per invocation, so the in-memory cursor above
+# can never advance rotation across real invocations. The cursor and
+# the last run's coverage summary therefore live in a DERIVED state
+# file, ``sweep-state.json``, in the library home. Derived means: it is
+# an optimization record, never a source of truth -- the journal alone
+# decides what is cataloged. Losing the file restarts rotation from
+# the beginning of the zone (safe: a full pass re-covers everything)
+# and resets the epoch; nothing is ever cataloged or skipped *because*
+# of this file. The manifest (D12) reads its sweep block from here.
+# ---------------------------------------------------------------------
+
+SWEEP_STATE_NAME = "sweep-state.json"
+
+
+def sweep_state_path(lib):
+    return os.path.join(lib.home, SWEEP_STATE_NAME)
+
+
+def load_sweep_state(lib):
+    """Read the derived sweep state; {} when absent or unreadable."""
+    try:
+        with open(sweep_state_path(lib), "rb") as fh:
+            state = json.loads(fh.read().decode("utf-8"))
+        return state if isinstance(state, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def store_sweep_state(lib, report, now=None):
+    """Persist cursor + coverage after a sweep run. Returns the state
+    written. A run that completed a full pass (not partial, at least
+    one file scanned) closes a rotation: the epoch advances and the
+    cursor resets to the start. A partial run stores the last scanned
+    path so the next process resumes rotation after it."""
+    from .core import atomic_write, dump_compact, iso
+    now = now or _now()
+    prev = load_sweep_state(lib)
+    epoch = prev.get("cursor_epoch") or 0
+    if not isinstance(epoch, int):
+        epoch = 0
+    state = {
+        "cursor": prev.get("cursor"),
+        "cursor_epoch": epoch,
+        "last_completed_utc": prev.get("last_completed_utc"),
+        "coverage": prev.get("coverage"),
+        "backlog_estimate": prev.get("backlog_estimate", 0),
+        "trigger_orphan_rate": prev.get("trigger_orphan_rate"),
+        "files_scanned_last_run": prev.get("files_scanned_last_run"),
+        "limit_hit_last_run": prev.get("limit_hit_last_run"),
+    }
+    if report.get("ran"):
+        complete = not report.get("partial")
+        if complete and report.get("scanned", 0) > 0:
+            state["cursor_epoch"] = epoch + 1
+            state["cursor"] = None
+        else:
+            cursor = getattr(lib, "_sweep_cursor", None)
+            if cursor:
+                state["cursor"] = cursor
+        state["last_completed_utc"] = iso(now)
+        state["coverage"] = "complete" if complete else "partial"
+        state["backlog_estimate"] = report.get(
+            "unswept_orphan_backlog", 0)
+        state["trigger_orphan_rate"] = report.get("trigger_orphan_rate")
+        state["files_scanned_last_run"] = report.get("scanned")
+        state["limit_hit_last_run"] = report.get("limit_hit")
+    atomic_write(sweep_state_path(lib),
+                 (dump_compact(state) + "\n").encode("utf-8"))
+    return state
+
+
+def run_sweep_persistent(lib, now=None,
+                         stability_interval=DEFAULT_STABILITY_INTERVAL,
+                         on_first_size_read=None):
+    """``run_sweep`` with the rotation cursor loaded from and stored
+    to the derived sweep-state file, closing with a PURE rebuild
+    (D13). This is the entry point the v2 CLI uses; the report gains a
+    ``sweep_state`` key with the state as stored."""
+    state = load_sweep_state(lib)
+    if state.get("cursor"):
+        lib._sweep_cursor = state["cursor"]
+    report = run_sweep(lib, now=now,
+                       stability_interval=stability_interval,
+                       on_first_size_read=on_first_size_read,
+                       pure_rebuild=True)
+    if os.path.isdir(lib.home):
+        report["sweep_state"] = store_sweep_state(lib, report, now=now)
+    return report

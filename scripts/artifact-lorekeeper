@@ -1,0 +1,22 @@
+#!/usr/bin/env python3
+"""Launcher for the artifact-lorekeeper v2 CLI (Release A).
+
+The implementation lives in the promoted conformance core package
+(``conformance/refimpl/cli.py``) so there is exactly one journal /
+lock / replay implementation. This script only puts the conformance
+directory on sys.path and hands over to it. Python 3 standard library
+only; run it with a plain python3:
+
+    python3 scripts/artifact-lorekeeper --home <library> <command> ...
+"""
+
+import os
+import sys
+
+sys.path.insert(0, os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "..", "conformance"))
+
+from refimpl.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())
