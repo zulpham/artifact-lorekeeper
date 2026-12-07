@@ -45,8 +45,13 @@ jobs:
           set -euo pipefail
           mkdir -p "$TMPDIR"
           df -T "$GITHUB_WORKSPACE" "$TMPDIR"
-          fs="$(stat -f -c %T "$GITHUB_WORKSPACE")"
-          echo "workspace filesystem: $fs"
+          # df -T's Type column is the authority here. stat -f %T is NOT
+          # usable for this assertion: ext2/3/4 share one superblock
+          # magic (0xEF53) and coreutils stat reports it as "ext2/ext3"
+          # even on a genuine ext4 mount (observed on run 47800119300,
+          # where df -T said ext4 and stat said ext2/ext3).
+          fs="$(df -T "$GITHUB_WORKSPACE" | awk 'NR==2 {print $2}')"
+          echo "workspace filesystem per df -T: $fs"
           [ "$fs" = ext4 ]
 
       - name: Run D5 gate battery (G8, G9, G10, G12)
