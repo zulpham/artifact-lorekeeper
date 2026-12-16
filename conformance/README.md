@@ -96,6 +96,10 @@ conformance/
                           dry-run create, execute, reheat,
                           hostile-archive rules, capability
                           gates, crash fixtures composing with B4
+    test_g15_release_d.py G15 Release D frozen + deletion
+                          (D1-D4): remote upload/verify,
+                          backup snapshot debt, shared-archive
+                          repackage, tombstones, crash fixtures
 ```
 
 ## Running
