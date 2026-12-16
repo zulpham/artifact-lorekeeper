@@ -84,16 +84,11 @@ def _feature_trust(feature, file_statuses):
 
 
 def _intake_backlog_outstanding(lib):
-    for raw in lib._read_journal_lines():
-        try:
-            import json
-            obj = json.loads(raw.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
-            continue
-        if isinstance(obj, dict) and obj.get("event_type") == \
-                "intake_backlog":
-            return True
-    return False
+    """Whether any intake backlog is still outstanding, using the
+    sweep's derivation (a later ancestor count-0 event clears the
+    descendant backlogs its complete enumeration covered)."""
+    events = sweep_mod._effective_events(lib)
+    return bool(sweep_mod._outstanding_backlogs(events))
 
 
 def search_projects(lib, query_text="", capabilities=None, patterns=None,
