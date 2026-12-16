@@ -818,8 +818,10 @@ class TestCapabilityGates(ReleaseBCase):
         self.assertTrue(caps["audit"])
         self.assertTrue(caps["catalog"])
         self.assertTrue(caps["project_index"])
-        self.assertFalse(caps["warm_transition"])
-        self.assertFalse(caps["cold_transition"])
+        # Release C turned warm/cold on; frozen/deletion stay
+        # refused until Release D (pk-000414 D6).
+        self.assertTrue(caps["warm_transition"])
+        self.assertTrue(caps["cold_transition"])
         self.assertFalse(caps["frozen_transition"])
         self.assertFalse(caps["deletion"])
         rc, env = self.run_cli("audit")
