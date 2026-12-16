@@ -72,20 +72,22 @@ from schemas import registry as R
 from schemas import validate as V
 
 CLI_NAME = "artifact-lorekeeper"
-CLI_VERSION = "2.0.0-c1"
+CLI_VERSION = "2.0.0-d1"
 
 # D11 capability table for this release stage (D6): Release A, B
-# (audit/repair) and C (warm/cold lifecycle) capabilities are on;
-# D (frozen/deletion) is refused until its own promotion gate
-# passes.
+# (audit/repair), C (warm/cold lifecycle) and D (frozen/deletion)
+# capabilities are on; the D6 promotion ladder is complete. The
+# policy preconditions still apply per operation: Frozen requires
+# an enabled frozen_remote with a verifiable target, deletion
+# requires deletion_enabled in the ACTIVE policy.
 CAPABILITIES = {
     "catalog": True,
     "project_index": True,
     "audit": True,
     "warm_transition": True,
     "cold_transition": True,
-    "frozen_transition": False,
-    "deletion": False,
+    "frozen_transition": True,
+    "deletion": True,
 }
 
 SUMMARY_EVIDENCE_TO_EVENT_EVIDENCE = {
@@ -745,6 +747,48 @@ def cmd_doctor(lib, args):
           if reheated_no_event else None,
           entities=reheated_no_event,
           recovery="reheat" if reheated_no_event else None)
+
+    debt = _frozen_backup_debt(lib)
+    check("frozen_backup",
+          "violation" if debt else "ok",
+          "every Frozen commit has its complete backup "
+          "snapshot (journal and catalog halves)"
+          if not debt else
+          "Frozen commit without complete backup snapshot "
+          "(both journal and catalog halves required; "
+          "partial coverage is debt) "
+          "(BLOCKED_REQUIRES_OPERATOR): "
+          + "; ".join(_frozen_backup_debt_detail(lib))
+          + "; new Frozen work is blocked until the operator "
+            "completes the snapshot explicitly",
+          classification="BLOCKED_REQUIRES_OPERATOR" if debt
+          else None,
+          safe_operations=["status", "doctor", "search",
+                           "backup complete"],
+          recovery="backup complete" if debt else None)
+
+    pending_del = _pending_deletions(lib, _journal_events(lib),
+                                     state)
+    pending_detail = []
+    for entry in pending_del:
+        note = ("removed path verified absent, tombstone "
+                "pending" if entry["absent"] else
+                "file present, deletion did not happen")
+        pending_detail.append(
+            f"{entry['candidate']['entity_id']} ({note})")
+    check("deletion_recovery",
+          "violation" if pending_del else "ok",
+          "no consumed deletion dry-run is left unclosed"
+          if not pending_del else
+          "consumed deletion dry-run candidates without "
+          "tombstone or closing fail: "
+          + ", ".join(pending_detail),
+          classification="RECOVERABLE_AUTOMATICALLY"
+          if pending_del else None,
+          entities=[p["candidate"]["entity_id"]
+                    for p in pending_del],
+          recovery="recover transitions" if pending_del
+          else None)
 
     violations = [c["invariant"] for c in checks
                   if c["status"] == "violation"]
@@ -2122,7 +2166,22 @@ def cmd_recover_transitions(lib, args):
     and surfaces a conflict. Re-runs are idempotent: covered
     items are skipped, an already-flagged conflict appends
     nothing new, and a source the operator restored completes on
-    the next run."""
+    the next run.
+
+    Release D extensions: a Frozen commit whose backup snapshot
+    is missing is BLOCKED_REQUIRES_OPERATOR -- recovery does not
+    complete its source removal before the operator completes
+    the snapshot explicitly (backup complete), and never
+    completes the snapshot itself. An unpaired Frozen prepare
+    may leave an uploaded remote object; recovery names it as
+    an orphan risk and does not delete remote bytes it cannot
+    journal. Consumed deletion dry-runs left unclosed by a
+    crash are closed here: removed path verified absent with
+    the governing event unchanged appends the tombstone; file
+    still present means the deletion did not happen and a
+    recovery transition_fail closes it; absent with a changed
+    governing event is an operator conflict, never a guessed
+    tombstone."""
     def body(lib, state):
         events = _journal_events(lib)
         prepares = [ev for ev in events
@@ -2160,6 +2219,7 @@ def cmd_recover_transitions(lib, args):
             protected.add(_norm_path(rec.get("path_or_root")))
         protected.discard(None)
         appended, recovered, conflicts, risks = [], [], [], []
+        backup_debt = set(_frozen_backup_debt(lib, events))
         flagged_now = set()
         covered_now = set()   # (dry_run_id, entity_id) failed now
         removed_now = set()   # (archive_path, entity_id) removed now
@@ -2223,6 +2283,23 @@ def cmd_recover_transitions(lib, args):
                     "entity_id": it["entity_id"],
                     "intermediate_state": "prepare_without_commit",
                     "classification": "RECOVERABLE_AUTOMATICALLY"})
+            final_named = pay.get("final_archive_path") or ""
+            if _inside(final_named,
+                       os.path.join(lib.home, "frozen")):
+                try:
+                    target_dir = _frozen_remote_target(lib)
+                except CliBlocked:
+                    target_dir = None
+                if target_dir:
+                    remote_object = os.path.join(
+                        target_dir, os.path.basename(final_named))
+                    if os.path.exists(remote_object):
+                        risks.append(
+                            "orphan remote object from an "
+                            "unpaired Frozen prepare: "
+                            + remote_object
+                            + "; recovery does not delete "
+                              "remote bytes it cannot journal")
 
         for index, ev in enumerate(events):
             if ev.get("event_type") != "transition_commit":
@@ -2236,6 +2313,23 @@ def cmd_recover_transitions(lib, args):
                        and (archive, it["entity_id"])
                        not in removed_now]
             if not pending:
+                continue
+            if pay.get("to_tier") == "Frozen" \
+                    and drid in backup_debt:
+                for it in pending:
+                    conflicts.append({
+                        "entity_id": it["entity_id"],
+                        "dry_run_id": drid,
+                        "reason": (
+                            "Frozen commit has no complete "
+                            "backup snapshot (journal and "
+                            "catalog halves; partial coverage "
+                            "is debt); source removal is not "
+                            "completed before the operator "
+                            "completes the snapshot explicitly "
+                            "(backup complete)"),
+                        "classification":
+                            "BLOCKED_REQUIRES_OPERATOR"})
                 continue
             commit_ids = {it["entity_id"]
                           for it in pay.get("items", [])}
@@ -2400,6 +2494,51 @@ def cmd_recover_transitions(lib, args):
                         "commit_without_source_removed",
                     "classification": "RECOVERABLE_AUTOMATICALLY"})
 
+        for entry in _pending_deletions(lib, events, state):
+            cand = entry["candidate"]
+            eid = cand["entity_id"]
+            drid = entry["dry_run_id"]
+            if entry["absent"] and entry["governing_match"]:
+                ev2 = lib._append_unlocked(
+                    "tombstone", eid,
+                    {"reason": "recovery: deletion dry-run "
+                               "consumed and removed path "
+                               "verified absent; completing "
+                               "the tombstone after a crash",
+                     "dry_run_id": drid,
+                     "removed_path": cand["path"]})
+                appended.append(ev2["event_id"])
+                recovered.append({
+                    "entity_id": eid,
+                    "intermediate_state":
+                        "deletion_without_tombstone",
+                    "classification": "RECOVERABLE_AUTOMATICALLY"})
+            elif not entry["absent"]:
+                ev2 = _append_transition_fail(
+                    lib, drid,
+                    [{"entity_id": eid,
+                      "reason": "deletion did not happen; the "
+                                "file is still present and the "
+                                "dry-run is consumed"}],
+                    "recovery",
+                    "deletion did not happen; file present")
+                appended.append(ev2["event_id"])
+                recovered.append({
+                    "entity_id": eid,
+                    "intermediate_state":
+                        "deletion_not_performed",
+                    "classification": "RECOVERABLE_AUTOMATICALLY"})
+            else:
+                conflicts.append({
+                    "entity_id": eid,
+                    "dry_run_id": drid,
+                    "reason": (
+                        "deletion candidate path is absent but "
+                        "the governing event changed since the "
+                        "dry-run; refusing to guess a tombstone"),
+                    "classification":
+                        "BLOCKED_REQUIRES_OPERATOR"})
+
         if conflicts:
             risks.append(
                 f"{len(conflicts)} transition conflicts require an "
@@ -2531,8 +2670,13 @@ def cmd_project_reproject(lib, args):
 # budget; archive building happens only under the entity lease.
 
 TIER_ORDER = {"Hot": 0, "Warm": 1, "Cold": 2, "Frozen": 3}
-ACTION_TIER = {"warm": "Warm", "cold": "Cold"}
-TIER_GATE = {"Warm": "warm_transition", "Cold": "cold_transition"}
+ACTION_TIER = {"warm": "Warm", "cold": "Cold", "frozen": "Frozen"}
+TIER_GATE = {"Warm": "warm_transition", "Cold": "cold_transition",
+             "Frozen": "frozen_transition"}
+# Dry-run proposed_action -> D11 capability gate. Transition
+# actions name their target tier; deletion is its own action with
+# its own dry-run object (pk-000415 row D3).
+ACTION_GATE = {**TIER_GATE, "delete": "deletion"}
 MANIFEST_MAX_BYTES = 16 * 1024 * 1024
 
 
@@ -2552,13 +2696,21 @@ def _managed_zone(lib):
         return None
 
 
-def _relation_brake_blocker(state, entity_id, target_tier):
+def _relation_brake_blocker(state, entity_id, target_tier,
+                            exclude_ids=()):
     """Relation brake (SKILL.md): B may not sit more than one
     tier cooler than its hottest direct-or-transitive referrer;
     a pinned referrer counts as Hot. Unknown, suspect, or
     temperature-inferred referrers block execution (they may be
     listed). The candidate itself is excluded: the brake is
-    about other files depending on it."""
+    about other files depending on it.
+
+    Deletion (target_tier "Deleted", Release D reading): any
+    live referrer outside the deletion group blocks -- deletion
+    is cooling without limit, and SKILL.md requires no
+    unresolved relation brake. Referrers inside the group are
+    traversed through (their own referrers still count) but do
+    not themselves block."""
     records = state["records"]
     incoming = {}
     for eid, rec in records.items():
@@ -2572,6 +2724,9 @@ def _relation_brake_blocker(state, entity_id, target_tier):
         if ref in seen:
             continue
         seen.add(ref)
+        if ref in exclude_ids:
+            stack.extend(incoming.get(ref, []))
+            continue
         rec = records.get(ref)
         if rec is None or rec.get("trust_state") != "ok" \
                 or rec.get("temperature_inferred"):
@@ -2582,17 +2737,29 @@ def _relation_brake_blocker(state, entity_id, target_tier):
         if hottest is None or TIER_ORDER[tier] < TIER_ORDER[hottest]:
             hottest = tier
         stack.extend(incoming.get(ref, []))
-    if hottest is not None and \
+    if target_tier == "Deleted":
+        if hottest is not None:
+            return "relation_brake"
+    elif hottest is not None and \
             TIER_ORDER[target_tier] > TIER_ORDER[hottest] + 1:
         return "relation_brake"
     return None
 
 
 def _candidate_blockers(lib, state, rec, target_tier, group_ids,
-                        own_dry_run_id=None):
+                        own_dry_run_id=None, allow_shared=False):
     """The C1 blocker set, recomputed identically at execute
     partition, prepare, and C5 revalidation. Listing a candidate
-    with blockers is always allowed; executing one never is."""
+    with blockers is always allowed; executing one never is.
+
+    Frozen (Release D): the candidate must be a Cold entity whose
+    source is the catalog archive_path inside cold/. A shared
+    Cold bundle is NOT a blocker for Frozen (allow_shared): the
+    eligible members are repackaged into a dedicated archive by
+    the C4 build, which only ever packs group members, and the
+    shared bundle is retained intact at source removal when
+    sharers remain outside the group (SKILL.md shared-archive
+    rule)."""
     blockers = []
     eid = rec["entity_id"]
     if rec.get("kind") == "project":
@@ -2613,12 +2780,20 @@ def _candidate_blockers(lib, state, rec, target_tier, group_ids,
             break
     if rec.get("kind") != "project":
         archive = rec.get("archive_path")
-        if archive:
+        if target_tier == "Frozen" and not archive:
+            blockers.append("not_cold_archived")
+        elif archive:
             tier = rec.get("tier")
             if tier == target_tier:
                 blockers.append("already_at_target_tier")
             elif TIER_ORDER.get(tier, 0) > TIER_ORDER[target_tier]:
                 blockers.append("past_target_tier")
+            if target_tier == "Frozen":
+                if tier not in ("Cold", "Frozen"):
+                    blockers.append("not_cold")
+                if tier == "Cold" and not _inside(
+                        archive, os.path.join(lib.home, "cold")):
+                    blockers.append("archive_not_in_cold")
             if not _inside(archive, lib.home):
                 blockers.append("archive_outside_library_home")
             if os.path.islink(archive):
@@ -2629,7 +2804,7 @@ def _candidate_blockers(lib, state, rec, target_tier, group_ids,
                        in state["records"].items()
                        if orec.get("archive_path") == archive
                        and not orec.get("deleted")}
-            if sharers - set(group_ids):
+            if sharers - set(group_ids) and not allow_shared:
                 blockers.append("shared_archive")
         else:
             path = rec.get("path_or_root")
@@ -2658,8 +2833,640 @@ def _evaluate_candidate(lib, state, entity_id, target_tier, group_ids):
         "proposed_action": target_tier,
         "bytes": rec.get("size") or 0,
         "blockers": _candidate_blockers(
-            lib, state, rec, target_tier, group_ids),
+            lib, state, rec, target_tier, group_ids,
+            allow_shared=(target_tier == "Frozen")),
     }
+
+
+# ---------------- Release D: deletion candidates, frozen remote --
+#
+# Remote target semantics (Release D reading, for Libero to
+# judge): policy frozen_remote.target is undefined beyond the
+# field, so this CLI implements LOCAL-DIRECTORY targets only -- a
+# plain absolute path or a file:// URI naming an existing
+# directory outside the library home and managed zone. Any other
+# scheme (s3://, https://, ssh://, ...) is blocked named as
+# unsupported; no network protocol is invented. Upload is a copy
+# into that directory under a temp name, checksum-verified by
+# re-reading, then published by atomic link so an existing
+# remote object is never overwritten.
+
+def _remote_object_path(uri):
+    """Local path named by a remote_uri, or None when the URI
+    is not a local file:// URI whose absence can be verified."""
+    if not uri or not isinstance(uri, str) \
+            or not uri.startswith("file://"):
+        return None
+    from urllib.parse import unquote, urlparse
+    parsed = urlparse(uri)
+    if parsed.netloc not in ("", "localhost"):
+        return None
+    return unquote(parsed.path)
+
+
+def _remote_copy_present(lib, entity_id):
+    """True when any remote_verify journaled for this entity
+    names a remote object that still exists (or whose absence
+    cannot be verified locally), regardless of the entity's
+    current tier. Reheating a Frozen entity orphans the remote
+    object; it does not unmake the copy, so deleting the
+    reheated zone file while that object persists would
+    tombstone bytes that still exist. The remote_verify
+    payload names only the archive, so attribution to entities
+    comes from the transition_prepare / transition_commit items
+    naming the same archive, plus the event envelope entity
+    for single-item transitions."""
+    events = _journal_events(lib)
+    archive_entities = {}
+    for ev in events:
+        pay = ev.get("payload") or {}
+        if ev.get("event_type") == "transition_commit":
+            archive = _norm_path(pay.get("archive_path"))
+            items = pay.get("items") or []
+        elif ev.get("event_type") == "transition_prepare":
+            archive = _norm_path(pay.get("final_archive_path"))
+            items = pay.get("items") or []
+        else:
+            continue
+        if archive:
+            archive_entities.setdefault(archive, set()).update(
+                it["entity_id"] for it in items
+                if isinstance(it, dict) and it.get("entity_id"))
+    for ev in events:
+        if ev.get("event_type") != "remote_verify":
+            continue
+        pay = ev.get("payload") or {}
+        entities = set(archive_entities.get(
+            _norm_path(pay.get("archive_path")), ()))
+        envelope_entity = ev.get("entity_id")
+        if envelope_entity and envelope_entity not in (
+                "sys_journal", "sys_policy"):
+            entities.add(envelope_entity)
+        if entity_id not in entities:
+            continue
+        remote_path = _remote_object_path(pay.get("remote_uri"))
+        if remote_path is None or os.path.exists(remote_path):
+            return True
+    return False
+
+
+def _retained_archive_blockers(lib, state, entity_id,
+                               deletion_path):
+    """Blockers for bytes retained in another live archive:
+    an archive that is still the catalog archive_path of some
+    other non-deleted record (a retained shared bundle, e.g.
+    after one sharer was repackaged out to Frozen) and whose
+    manifest still carries this entity. Deleting the entity's
+    current path would leave those member bytes behind under
+    a tombstone. The deletion path itself is excluded, so the
+    last catalog sharer of a retained bundle may delete it
+    (destroying only a stale copy of a sibling that retains
+    its own copies). An existing retained archive whose
+    manifest cannot be read blocks as unverifiable: absence
+    of membership cannot be proven from a refused archive."""
+    blockers = []
+    deletion_norm = _norm_path(deletion_path)
+    archives = []
+    for other, orec in sorted(state["records"].items()):
+        if other == entity_id or orec.get("deleted"):
+            continue
+        archive = orec.get("archive_path")
+        if not archive or _norm_path(archive) == deletion_norm:
+            continue
+        if archive not in archives:
+            archives.append(archive)
+    for archive in archives:
+        if not os.path.isfile(archive):
+            continue
+        try:
+            manifest, _kind, _members = _read_manifest(
+                lib, archive)
+        except (ValueError, OSError):
+            if "retained_archive_membership_unverifiable" \
+                    not in blockers:
+                blockers.append(
+                    "retained_archive_membership_unverifiable")
+            continue
+        if any(isinstance(entry, dict)
+               and entry.get("entity_id") == entity_id
+               for entry in manifest["entries"]):
+            if "retained_archive_membership" not in blockers:
+                blockers.append("retained_archive_membership")
+    return blockers
+
+
+def _orphan_archive_blockers(lib, state, entity_id,
+                             deletion_path):
+    """Blockers for bytes retained in an orphan local archive:
+    an archive under the library home tier directories
+    (warm/, cold/, frozen/), or named by a transition_commit
+    for this entity, that no live record references as its
+    archive_path -- e.g. the Frozen bundle a reheat left
+    behind when it cleared the catalog archive_path. Its
+    manifest still carries this entity's member bytes, so
+    deleting the current path would tombstone bytes that
+    persist inside the library home itself. The operator
+    removes the orphan archive first, the same pattern as
+    the remote copy; its verified absence unblocks deletion.
+    Excluded: the deletion path itself (the last catalog
+    sharer deleting a retained bundle, an all-members-
+    approved shared deletion) and archives a live record
+    still references (those are the retained-archive check,
+    named separately). An existing orphan archive whose
+    manifest cannot be read blocks as unverifiable, mirroring
+    the retained-archive handling: absence of membership
+    cannot be proven from a refused archive."""
+    blockers = []
+    deletion_real = os.path.realpath(deletion_path) \
+        if deletion_path else None
+    live_archives = {
+        os.path.realpath(orec["archive_path"])
+        for orec in state["records"].values()
+        if not orec.get("deleted") and orec.get("archive_path")}
+    candidates = {}
+
+    def consider(path):
+        if not path or not os.path.isfile(path):
+            return
+        real = os.path.realpath(path)
+        if real == deletion_real or real in live_archives:
+            return
+        candidates.setdefault(real, path)
+
+    for sub in ("warm", "cold", "frozen"):
+        tier_dir = os.path.join(lib.home, sub)
+        if not os.path.isdir(tier_dir):
+            continue
+        for root, _dirs, files in os.walk(tier_dir):
+            for name in sorted(files):
+                if name.endswith((".zip", ".tar.xz",
+                                  ".tar.gz", ".tgz")):
+                    consider(os.path.join(root, name))
+    for ev in _journal_events(lib):
+        if ev.get("event_type") != "transition_commit":
+            continue
+        pay = ev.get("payload") or {}
+        items = pay.get("items") or []
+        if any(isinstance(it, dict)
+               and it.get("entity_id") == entity_id
+               for it in items):
+            consider(pay.get("archive_path"))
+    for archive in sorted(candidates.values()):
+        try:
+            manifest, _kind, _members = _read_manifest(
+                lib, archive)
+        except (ValueError, OSError):
+            if "orphan_archive_membership_unverifiable" \
+                    not in blockers:
+                blockers.append(
+                    "orphan_archive_membership_unverifiable")
+            continue
+        if any(isinstance(entry, dict)
+               and entry.get("entity_id") == entity_id
+               for entry in manifest["entries"]):
+            if "orphan_archive_membership" not in blockers:
+                blockers.append("orphan_archive_membership")
+    return blockers
+
+
+def _delete_blockers(lib, state, rec, group_ids,
+                     own_dry_run_id=None):
+    """D3 blocker set: current verified checksum, unpinned,
+    relation brake passes, and bytes inside a shared
+    multi-member archive are deletable only when every member
+    is approved in the same dry-run -- otherwise the member is
+    reheated out first (SKILL.md Deletion). No repackage path
+    is offered for deletion: rewriting a bundle without the
+    deleted member has no journal event that records it
+    honestly, so the reading is fail-closed. Three copies
+    beyond the current path also block, at dry-run create and
+    at execute revalidation alike (this function is both): a
+    remote object named by any remote_verify for the entity
+    that still exists, whatever the current tier; member
+    bytes retained in another live record's archive manifest;
+    and member bytes in an orphan local archive under the
+    tier directories that no live record references."""
+    blockers = []
+    eid = rec["entity_id"]
+    if rec.get("kind") == "project":
+        blockers.append("project_file")
+    if rec.get("deleted"):
+        blockers.append("deleted")
+    if rec.get("trust_state") != "ok":
+        blockers.append("suspect")
+    if rec.get("pinned"):
+        blockers.append("pinned")
+    if rec.get("temperature_inferred"):
+        blockers.append("temperature_inferred")
+    if rec.get("hash_status") not in ("baseline_recorded",
+                                      "matched"):
+        blockers.append(f"hash_status:{rec.get('hash_status')}")
+    for (drid, pending_eid) in state["pending_prepares"]:
+        if pending_eid == eid and drid != own_dry_run_id:
+            blockers.append("leased")
+            break
+    if rec.get("kind") != "project":
+        archive = rec.get("archive_path")
+        if archive:
+            if not _inside(archive, lib.home):
+                blockers.append("archive_outside_library_home")
+            if os.path.islink(archive):
+                blockers.append("archive_is_symlink")
+            elif not os.path.isfile(archive):
+                blockers.append("source_missing")
+            sharers = {other for other, orec
+                       in state["records"].items()
+                       if orec.get("archive_path") == archive
+                       and not orec.get("deleted")}
+            if sharers - set(group_ids):
+                blockers.append("shared_archive")
+        else:
+            path = rec.get("path_or_root")
+            if not _inside(path, _managed_zone(lib)):
+                blockers.append("outside_managed_zone")
+            if path and os.path.islink(path):
+                blockers.append("source_is_symlink")
+            elif not path or not os.path.isfile(path):
+                blockers.append("source_missing")
+        # Copies beyond the current path: a tombstone while
+        # any persists would claim a deletion that did not
+        # happen. The operator removes the remote copy and
+        # any orphan local archive first; their verified
+        # absence unblocks deletion at any tier, including
+        # after a reheat orphaned both.
+        if _remote_copy_present(lib, eid):
+            blockers.append("frozen_remote_copy_present")
+        deletion_path = rec.get("archive_path") or \
+            rec.get("path_or_root")
+        blockers.extend(_retained_archive_blockers(
+            lib, state, eid, deletion_path))
+        blockers.extend(_orphan_archive_blockers(
+            lib, state, eid, deletion_path))
+    brake = _relation_brake_blocker(state, eid, "Deleted",
+                                    exclude_ids=set(group_ids))
+    if brake:
+        blockers.append(brake)
+    return blockers
+
+
+def _evaluate_delete_candidate(lib, state, entity_id, group_ids):
+    """D3 candidate: path is the physical removal path -- the
+    archive for an archived entity, the zone file otherwise.
+    expected_source_sha256/size are the entity content facts
+    re-verified at execute (member bytes for archived)."""
+    rec = state["records"][entity_id]
+    path = rec.get("archive_path") or rec.get("path_or_root") or ""
+    return {
+        "entity_id": entity_id,
+        "path": os.path.realpath(path) if path else path,
+        "evaluated_event_id": state["evaluated"].get(entity_id),
+        "expected_source_sha256": rec.get("sha256"),
+        "expected_size": rec.get("size"),
+        "current_tier": rec.get("tier"),
+        "proposed_action": "delete",
+        "bytes": rec.get("size") or 0,
+        "blockers": _delete_blockers(lib, state, rec, group_ids),
+    }
+
+
+def _frozen_remote_target(lib):
+    """Resolve policy frozen_remote to a local target directory.
+    Raises CliBlocked naming the exact precondition that fails;
+    never guesses a destination."""
+    try:
+        remote = lib.policy().get("frozen_remote")
+    except (OSError, ValueError):
+        remote = None
+    if not isinstance(remote, dict) or remote.get("enabled") \
+            is not True:
+        raise CliBlocked(
+            ["frozen_remote.enabled is not true in the ACTIVE "
+             "policy; Frozen transition blocked"])
+    if remote.get("supports_checksum_verify") is not True:
+        raise CliBlocked(
+            ["frozen_remote.supports_checksum_verify is not "
+             "true; a Frozen destination whose checksum cannot "
+             "be verified is refused"])
+    target = remote.get("target")
+    if not target or not isinstance(target, str):
+        raise CliBlocked(
+            ["frozen_remote.target is null or not a string; "
+             "Frozen transition blocked"])
+    if target.startswith("file://"):
+        from urllib.parse import unquote, urlparse
+        parsed = urlparse(target)
+        if parsed.netloc not in ("", "localhost"):
+            raise CliBlocked(
+                [f"frozen_remote.target {target!r}: file:// "
+                 "host other than localhost is unsupported; "
+                 "only local-directory targets are implemented"])
+        path = unquote(parsed.path)
+    elif "://" in target:
+        scheme = target.split("://", 1)[0]
+        raise CliBlocked(
+            [f"frozen_remote.target scheme {scheme!r} is "
+             "unsupported; only local-directory targets (plain "
+             "absolute path or file:// URI) are implemented, "
+             "no network protocol is invented"])
+    else:
+        path = target
+    if not os.path.isabs(path):
+        raise CliBlocked(
+            [f"frozen_remote.target {target!r} is not an "
+             "absolute path; relative remote targets are "
+             "ambiguous and refused"])
+    path = os.path.realpath(path)
+    if not os.path.isdir(path):
+        raise CliBlocked(
+            [f"frozen_remote.target directory does not exist: "
+             f"{path}; the destination is operator-provisioned, "
+             "the CLI does not create remote roots"])
+    if _inside(path, lib.home) or path == os.path.realpath(
+            lib.home):
+        raise CliBlocked(
+            ["frozen_remote.target is inside the library home; "
+             "that is not a remote destination"])
+    zone = _managed_zone(lib)
+    if zone and (_inside(path, zone)
+                 or path == os.path.realpath(zone)):
+        raise CliBlocked(
+            ["frozen_remote.target is inside the managed zone; "
+             "that is not a remote destination"])
+    return path
+
+
+def _deletion_precondition(lib):
+    try:
+        enabled = lib.policy().get("deletion_enabled")
+    except (OSError, ValueError):
+        enabled = None
+    if enabled is not True:
+        raise CliBlocked(
+            ["deletion_enabled is not true in the ACTIVE "
+             "policy; deletion blocked"])
+
+
+def _backup_paths(lib, dry_run_id):
+    base = os.path.join(lib.home, "backups")
+    return (os.path.join(base, f"{dry_run_id}-journal.jsonl"),
+            os.path.join(base, f"{dry_run_id}-catalog.jsonl"))
+
+
+def _frozen_commits_by_dry_run(events):
+    """Frozen transition_commit events grouped by dry-run ID,
+    in journal order."""
+    grouped = {}
+    for ev in events:
+        pay = ev.get("payload") or {}
+        if ev.get("event_type") == "transition_commit" \
+                and pay.get("to_tier") == "Frozen":
+            grouped.setdefault(pay.get("dry_run_id"),
+                               []).append(ev)
+    return grouped
+
+
+def _backup_coverage(lib, dry_run_id, commits):
+    """Which halves of the backup snapshot for a Frozen
+    dry-run actually cover its commit(s). Coverage requires
+    BOTH halves; partial coverage is debt. The journal half
+    covers when backups/<dry_run_id>-journal.jsonl is a
+    regular file (not a symlink) containing every Frozen
+    commit event ID for the dry-run. The catalog half covers
+    when backups/<dry_run_id>-catalog.jsonl is a regular file
+    (not a symlink) that parses as JSONL and carries a record
+    for every entity named in those commits -- the checkable
+    form of "contains the commit state" that stays true for a
+    late completion taken after later lifecycle moves."""
+    journal_snap, catalog_snap = _backup_paths(lib, dry_run_id)
+    journal_covered = False
+    if os.path.isfile(journal_snap) \
+            and not os.path.islink(journal_snap):
+        try:
+            with open(journal_snap, "rb") as fh:
+                data = fh.read()
+            journal_covered = all(
+                ev["event_id"].encode() in data for ev in commits)
+        except OSError:
+            journal_covered = False
+    catalog_covered = False
+    if os.path.isfile(catalog_snap) \
+            and not os.path.islink(catalog_snap):
+        try:
+            with open(catalog_snap, encoding="utf-8") as fh:
+                seen = set()
+                for line in fh:
+                    if not line.strip():
+                        continue
+                    obj = json.loads(line)
+                    if isinstance(obj, dict) \
+                            and obj.get("entity_id"):
+                        seen.add(obj["entity_id"])
+            wanted = {it["entity_id"] for ev in commits
+                      for it in (ev.get("payload") or {}).get(
+                          "items", [])}
+            catalog_covered = wanted <= seen
+        except (OSError, ValueError):
+            catalog_covered = False
+    return {"journal": journal_covered,
+            "catalog": catalog_covered}
+
+
+def _backup_missing_halves(lib, dry_run_id, commits):
+    coverage = _backup_coverage(lib, dry_run_id, commits)
+    return [name for name in ("journal", "catalog")
+            if not coverage[name]]
+
+
+def _frozen_backup_debt(lib, events=None):
+    """Dry-run IDs whose Frozen transition_commit has no
+    covering backup snapshot (pk-000415 row D2,
+    frozen.after_commit_before_backup is
+    BLOCKED_REQUIRES_OPERATOR). A snapshot covers only when
+    BOTH the journal and catalog halves cover (see
+    _backup_coverage); a crash between the two links leaves
+    partial coverage, which is debt, never a completed
+    backup."""
+    if events is None:
+        events = _journal_events(lib)
+    debt = []
+    for drid, commits in _frozen_commits_by_dry_run(
+            events).items():
+        if _backup_missing_halves(lib, drid, commits):
+            debt.append(drid)
+    return debt
+
+
+def _frozen_backup_debt_detail(lib):
+    """Human-readable debt entries naming the missing or
+    non-covering snapshot half per dry-run, for doctor."""
+    events = _journal_events(lib)
+    grouped = _frozen_commits_by_dry_run(events)
+    detail = []
+    for drid in _frozen_backup_debt(lib, events):
+        missing = _backup_missing_halves(
+            lib, drid, grouped.get(drid) or [])
+        detail.append(
+            f"{drid} (missing/non-covering "
+            + " and ".join(missing) + " half)")
+    return detail
+
+
+def _require_no_frozen_backup_debt(lib):
+    debt = _frozen_backup_debt(lib)
+    if debt:
+        raise CliBlocked(
+            ["a Frozen commit has no complete backup snapshot "
+             "(both journal and catalog halves required; "
+             "partial coverage is debt) "
+             "(BLOCKED_REQUIRES_OPERATOR): " + ", ".join(debt)
+             + "; complete the snapshot explicitly before new "
+               "Frozen work, it is never completed silently"],
+            next_action="backup complete")
+
+
+def _write_snapshot_half(source, snap, replace=False):
+    """Write one snapshot half atomically: temp file in the
+    backups directory, fsync, then publish by hard link (which
+    refuses an existing path, dangling symlink included) or,
+    only under explicit operator confirmation, by atomic
+    rename replacing a non-covering half. Caller holds L1."""
+    with open(source, "rb") as fh:
+        data = fh.read()
+    tmp = f"{snap}.tmp.{os.getpid()}.{os.urandom(6).hex()}"
+    try:
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if replace:
+            os.replace(tmp, snap)
+        else:
+            os.link(tmp, snap)
+    finally:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+    fsync_dir(os.path.dirname(snap))
+
+
+def _stamp_snapshots(lib, snaps):
+    """Snapshot mtimes strictly newer than the journal and
+    catalog writes they capture."""
+    newest = max(os.stat(lib.journal_path).st_mtime_ns,
+                 os.stat(lib.catalog_path).st_mtime_ns)
+    stamp = max(time.time_ns(), newest + 1_000_000)
+    for snap in snaps:
+        os.utime(snap, ns=(stamp, stamp))
+
+
+def _snapshot_backup(lib, dry_run_id):
+    """Snapshot journal.jsonl + catalog.jsonl into backups/,
+    atomically, fsynced, mtime strictly newer than the journal
+    and catalog writes they capture. Caller holds L1. Refuses
+    to overwrite an existing snapshot half; a crash between
+    the journal and catalog links leaves partial coverage,
+    which is backup debt completed explicitly by backup
+    complete, never silently. Returns [paths]."""
+    journal_snap, catalog_snap = _backup_paths(lib, dry_run_id)
+    os.makedirs(os.path.dirname(journal_snap), exist_ok=True)
+    for snap in (journal_snap, catalog_snap):
+        if os.path.lexists(snap):
+            raise ValueError(
+                f"backup snapshot already exists: {snap}; "
+                "refusing to overwrite")
+    written = []
+    for source, snap in ((lib.journal_path, journal_snap),
+                         (lib.catalog_path, catalog_snap)):
+        _write_snapshot_half(source, snap)
+        written.append(snap)
+    _stamp_snapshots(lib, written)
+    return written
+
+
+def _complete_backup_snapshot(lib, dry_run_id, commits):
+    """Complete a Frozen backup snapshot under the operator's
+    explicit confirmation (backup complete): a missing half
+    is written, a present but non-covering half is replaced
+    atomically, a covering half is left untouched. Returns
+    ([journal_snap, catalog_snap], [action strings naming
+    each half completed or replaced]). Raises ValueError if
+    coverage still does not hold afterwards, naming the
+    remedy, so no debt is permanent without an operator
+    path."""
+    journal_snap, catalog_snap = _backup_paths(lib, dry_run_id)
+    os.makedirs(os.path.dirname(journal_snap), exist_ok=True)
+    coverage = _backup_coverage(lib, dry_run_id, commits)
+    actions, written = [], []
+    for name, source, snap in (
+            ("journal", lib.journal_path, journal_snap),
+            ("catalog", lib.catalog_path, catalog_snap)):
+        if coverage[name]:
+            continue
+        existed = os.path.lexists(snap)
+        _write_snapshot_half(source, snap, replace=existed)
+        written.append(snap)
+        actions.append(
+            ("replaced non-covering " if existed
+             else "completed missing ")
+            + f"{name} backup snapshot half: {snap}")
+    if written:
+        _stamp_snapshots(lib, written)
+    missing = _backup_missing_halves(lib, dry_run_id, commits)
+    if missing:
+        raise ValueError(
+            "backup snapshot still does not cover its Frozen "
+            "commit (missing/non-covering "
+            + " and ".join(missing)
+            + " half); remedy: remove or repair the "
+              "obstructing snapshot path under backups/ for "
+              f"dry-run {dry_run_id}, then re-run backup "
+              "complete with explicit confirmation")
+    return [journal_snap, catalog_snap], actions
+
+
+def _pending_deletions(lib, events, state):
+    """Consumed deletion dry-run candidates with neither a
+    tombstone nor a transition_fail closing them: the crash
+    window of pk-000415 row D4 (delete.after_removal_before_
+    tombstone) and its neighbours. Each entry: {dry_run_id,
+    candidate, absent, governing_match}. Read-only."""
+    tombstoned, failed = set(), set()
+    for ev in events:
+        pay = ev.get("payload") or {}
+        if ev.get("event_type") == "tombstone":
+            tombstoned.add((pay.get("dry_run_id"),
+                            ev.get("entity_id")))
+        elif ev.get("event_type") == "transition_fail":
+            for it in pay.get("items", []):
+                failed.add((pay.get("dry_run_id"),
+                            it["entity_id"]))
+    pending = []
+    dry_dir = os.path.join(lib.home, "dry-runs")
+    if not os.path.isdir(dry_dir):
+        return pending
+    for name in sorted(os.listdir(dry_dir)):
+        if not name.endswith(".json"):
+            continue
+        doc, error = _read_dry_run_doc(lib, name[:-5])
+        if error or not doc.get("consumed"):
+            continue
+        for cand in doc["candidates"]:
+            if cand["proposed_action"] != "delete":
+                continue
+            key = (doc["dry_run_id"], cand["entity_id"])
+            if key in tombstoned or key in failed:
+                continue
+            rec = state["records"].get(cand["entity_id"])
+            pending.append({
+                "dry_run_id": doc["dry_run_id"],
+                "candidate": cand,
+                "absent": not os.path.exists(cand["path"]),
+                "governing_match": rec is not None
+                and not rec.get("deleted")
+                and state["evaluated"].get(cand["entity_id"])
+                == cand["evaluated_event_id"]})
+    return pending
 
 
 def _dry_run_path(lib, dry_run_id):
@@ -2695,13 +3502,26 @@ def _read_dry_run_doc(lib, dry_run_id):
 
 
 def cmd_dry_run_create(lib, args):
-    """C1 dry-run create: freeze expectations under L1, write the
-    dry-run atomically, append nothing. Any candidate may be
+    """C1/D3 dry-run create: freeze expectations under L1, write
+    the dry-run atomically, append nothing. Any candidate may be
     listed with its blockers, including inferred and unverified
-    entries; a dry-run authorizes nothing."""
-    target_tier = ACTION_TIER[args.action]
-    require_capability(TIER_GATE[target_tier])  # G1
+    entries; a dry-run authorizes nothing. Frozen creation is
+    blocked named unless the frozen_remote preconditions hold
+    and no Frozen backup debt is outstanding; deletion creation
+    is blocked named unless deletion_enabled is true in the
+    ACTIVE policy (D3 G1 precondition)."""
+    if args.action == "delete":
+        require_capability("deletion")  # G1
+        target_tier = None
+    else:
+        target_tier = ACTION_TIER[args.action]
+        require_capability(TIER_GATE[target_tier])  # G1
     require_active(lib, "dry-run create")
+    if args.action == "frozen":
+        _frozen_remote_target(lib)
+        _require_no_frozen_backup_debt(lib)
+    elif args.action == "delete":
+        _deletion_precondition(lib)
     entity_ids = list(args.entity_ids or [])
     if not entity_ids:
         raise CliBlocked(
@@ -2735,10 +3555,16 @@ def cmd_dry_run_create(lib, args):
                  "positive integer; refusing to mint a dry-run "
                  "with an undefined expiry"])
         now = datetime.now(timezone.utc)
-        candidates = [
-            _evaluate_candidate(lib, state, eid, target_tier,
-                                set(entity_ids))
-            for eid in entity_ids]
+        if args.action == "delete":
+            candidates = [
+                _evaluate_delete_candidate(
+                    lib, state, eid, set(entity_ids))
+                for eid in entity_ids]
+        else:
+            candidates = [
+                _evaluate_candidate(lib, state, eid, target_tier,
+                                    set(entity_ids))
+                for eid in entity_ids]
         dry_dir = os.path.join(lib.home, "dry-runs")
         os.makedirs(dry_dir, exist_ok=True)
         for _attempt in range(10):
@@ -2757,11 +3583,30 @@ def cmd_dry_run_create(lib, args):
             "consumed": False,
             "candidates": candidates,
         }
+        shared_notes = []
+        if args.action == "frozen":
+            for cand in candidates:
+                rec = state["records"].get(cand["entity_id"]) \
+                    or {}
+                archive = rec.get("archive_path")
+                if not archive:
+                    continue
+                sharers = {other for other, orec
+                           in state["records"].items()
+                           if orec.get("archive_path") == archive
+                           and not orec.get("deleted")}
+                if sharers - set(entity_ids):
+                    shared_notes.append(
+                        f"{cand['entity_id']}: source archive "
+                        "is shared by entities outside this "
+                        "dry-run; the eligible member will be "
+                        "repackaged into a dedicated archive "
+                        "and the shared bundle retained intact")
         atomic_write(_dry_run_path(lib, dry_run_id),
                      (dump_compact(doc) + "\n").encode("utf-8"),
                      fp_after_fsync="dryrun.after_write_before_fsync")
     blocked = [c["entity_id"] for c in candidates if c["blockers"]]
-    risks = []
+    risks = list(shared_notes)
     if blocked:
         risks.append(
             "candidates listed with blockers (not executable): "
@@ -2790,13 +3635,12 @@ def _consume_dry_run_locked(lib, dry_run_id, now):
         raise CliBlocked([error], next_action="dry-run create")
     actions = {c["proposed_action"] for c in doc["candidates"]}
     for action in sorted(actions):
-        if action not in TIER_GATE:
+        if action not in ACTION_GATE:
             raise CliBlocked(
-                [f"dry-run action {action!r} has no command "
-                 "surface in this CLI build; frozen/deletion are "
-                 "Release D (pk-000414 D6) and this dry-run was "
-                 "not consumed"])
-        require_capability(TIER_GATE[action])  # G2
+                [f"dry-run action {action!r} is not a known "
+                 "action in this CLI build and this dry-run "
+                 "was not consumed"])
+        require_capability(ACTION_GATE[action])  # G2
     if doc.get("consumed"):
         raise CliBlocked(
             [f"dry-run {dry_run_id} already consumed; a consumed "
@@ -2897,7 +3741,8 @@ def _partition_candidates(lib, state, candidates, own_dry_run_id=None):
         reasons.extend(_candidate_blockers(
             lib, state, rec, cand["proposed_action"],
             group_ids.get(key, {eid}),
-            own_dry_run_id=own_dry_run_id))
+            own_dry_run_id=own_dry_run_id,
+            allow_shared=(cand["proposed_action"] == "Frozen")))
         if not reasons and not rec.get("archive_path"):
             sha, done = _streaming_hash(cand["path"],
                                         _hash_budget(lib))
@@ -3386,7 +4231,11 @@ def _prepare_group(lib, dry_run_id, key, candidates):
         if not eligible:
             return None, skipped, events
         ext = "zip" if to_tier == "Warm" else "tar.xz"
-        sub = "warm" if to_tier == "Warm" else "cold"
+        # Frozen builds a Cold-format archive; its local copy is
+        # published under frozen/ and retained after the cold
+        # source is removed (SKILL.md steps 5 and 8).
+        sub = {"Warm": "warm", "Cold": "cold",
+               "Frozen": "frozen"}[to_tier]
         final_path = os.path.join(
             lib.home, sub,
             f"{dry_run_id}-{from_tier.lower()}-to-"
@@ -3514,6 +4363,69 @@ def _fail_plan(lib, plan, phase, reason):
     return [ev["event_id"]]
 
 
+
+def _revalidate_plan(lib, plan, doc, state):
+    """C5/D2 revalidation under L1: policy identity, the dry-run
+    still the consumed one, prepare still the latest word,
+    governing events, blockers, source checksums against the
+    prepare record, final path still free. Returns problem
+    strings; empty means publish may proceed."""
+    dry_run_id = plan["dry_run_id"]
+    problems = []
+    if lib.policy_sha256() != doc["policy_sha256"]:
+        problems.append("policy identity changed")
+    current_doc, error = _read_dry_run_doc(lib, dry_run_id)
+    if error or not current_doc.get("consumed"):
+        problems.append("dry-run is no longer the consumed one")
+    journal = _journal_events(lib)
+    covered = set()
+    for ev in journal:
+        pay = ev.get("payload") or {}
+        if pay.get("dry_run_id") != dry_run_id:
+            continue
+        if ev.get("event_type") in ("transition_commit",
+                                    "transition_fail"):
+            for it in pay.get("items", []):
+                covered.add(it["entity_id"])
+    for cand in plan["candidates"]:
+        eid = cand["entity_id"]
+        if eid in covered:
+            problems.append(
+                f"{eid}: prepare is no longer the latest word")
+        if state["evaluated"].get(eid) != \
+                cand["evaluated_event_id"]:
+            problems.append(f"{eid}: governing event changed")
+        rec = state["records"].get(eid)
+        if rec is None:
+            problems.append(f"{eid}: no catalog record")
+            continue
+        blockers = _candidate_blockers(
+            lib, state, rec, plan["to_tier"], plan["group_ids"],
+            own_dry_run_id=dry_run_id,
+            allow_shared=(plan["to_tier"] == "Frozen"))
+        if blockers:
+            problems.append(
+                f"{eid}: blocked at revalidation "
+                f"[{', '.join(blockers)}]")
+    prep_by_eid = {it["entity_id"]: it
+                   for it in plan["prepare_items"]}
+    for cand in plan["candidates"]:
+        pit = prep_by_eid[cand["entity_id"]]
+        sha, done = _streaming_hash(pit["source_path"],
+                                    _hash_budget(lib))
+        if not done:
+            problems.append(
+                f"{cand['entity_id']}: source checksum "
+                "verification inconclusive")
+        elif sha != pit["source_sha256"]:
+            problems.append(
+                f"{cand['entity_id']}: source checksum "
+                "changed since prepare")
+    if os.path.exists(plan["final_path"]):
+        problems.append("final archive path already exists; "
+                        "refusing to overwrite")
+    return problems
+
 def _publish_commit_remove(lib, plan, doc):
     """C5+C6 under one L1 hold: revalidate everything, G3 gate,
     publish, commit, rebuild, verify, remove sources, append
@@ -3534,59 +4446,7 @@ def _publish_commit_remove(lib, plan, doc):
                                "source untouched, temp archive "
                                "left for recovery")
             return group, events
-        # Revalidate everything (matrix C5).
-        problems = []
-        if lib.policy_sha256() != doc["policy_sha256"]:
-            problems.append("policy identity changed")
-        current_doc, error = _read_dry_run_doc(lib, dry_run_id)
-        if error or not current_doc.get("consumed"):
-            problems.append("dry-run is no longer the consumed one")
-        journal = _journal_events(lib)
-        covered = set()
-        for ev in journal:
-            pay = ev.get("payload") or {}
-            if pay.get("dry_run_id") != dry_run_id:
-                continue
-            if ev.get("event_type") in ("transition_commit",
-                                        "transition_fail"):
-                for it in pay.get("items", []):
-                    covered.add(it["entity_id"])
-        for cand in plan["candidates"]:
-            eid = cand["entity_id"]
-            if eid in covered:
-                problems.append(
-                    f"{eid}: prepare is no longer the latest word")
-            if state["evaluated"].get(eid) != \
-                    cand["evaluated_event_id"]:
-                problems.append(f"{eid}: governing event changed")
-            rec = state["records"].get(eid)
-            if rec is None:
-                problems.append(f"{eid}: no catalog record")
-                continue
-            blockers = _candidate_blockers(
-                lib, state, rec, plan["to_tier"], plan["group_ids"],
-                own_dry_run_id=dry_run_id)
-            if blockers:
-                problems.append(
-                    f"{eid}: blocked at revalidation "
-                    f"[{', '.join(blockers)}]")
-        prep_by_eid = {it["entity_id"]: it
-                       for it in plan["prepare_items"]}
-        for cand in plan["candidates"]:
-            pit = prep_by_eid[cand["entity_id"]]
-            sha, done = _streaming_hash(pit["source_path"],
-                                        _hash_budget(lib))
-            if not done:
-                problems.append(
-                    f"{cand['entity_id']}: source checksum "
-                    "verification inconclusive")
-            elif sha != pit["source_sha256"]:
-                problems.append(
-                    f"{cand['entity_id']}: source checksum "
-                    "changed since prepare")
-        if os.path.exists(plan["final_path"]):
-            problems.append("final archive path already exists; "
-                            "refusing to overwrite")
+        problems = _revalidate_plan(lib, plan, doc, state)
         if problems:
             reason = "; ".join(problems)
             _discard_temp(plan)
@@ -3710,6 +4570,622 @@ def _publish_commit_remove(lib, plan, doc):
         return group, events
 
 
+
+def _upload_frozen(lib, plan):
+    """D1 under the entity lease, no journal writes: copy the
+    built+verified Cold-format archive to the remote target
+    under a temp name, verify remote identity AND checksum by
+    re-reading the uploaded bytes, then publish the remote
+    object by atomic link (an existing remote object is never
+    overwritten). The verified result is held in memory only.
+    Raises ValueError on any failure; a partial temp object is
+    removed, and nothing is published under the final remote
+    name until its bytes verify. A crash mid-upload can leave
+    a .<name>.tmp.* orphan in the target directory; it is never
+    mistaken for the published object."""
+    try:
+        target_dir = _frozen_remote_target(lib)
+    except CliBlocked as exc:
+        raise ValueError("; ".join(exc.risks))
+    remote_name = os.path.basename(plan["final_path"])
+    remote_path = os.path.join(target_dir, remote_name)
+    if os.path.exists(remote_path):
+        raise ValueError(
+            f"remote object already exists: {remote_path}; "
+            "refusing to overwrite a remote archive")
+    temp_remote = os.path.join(
+        target_dir,
+        f".{remote_name}.tmp.{os.getpid()}."
+        + os.urandom(6).hex())
+    try:
+        with open(plan["temp_path"], "rb") as src, \
+                open(temp_remote, "wb") as sink:
+            first = True
+            while True:
+                chunk = src.read(1024 * 256)
+                if not chunk:
+                    break
+                sink.write(chunk)
+                if first:
+                    FP.hit("frozen.during_upload")
+                    first = False
+            sink.flush()
+            os.fsync(sink.fileno())
+        fsync_dir(target_dir)
+        FP.hit("frozen.after_upload_before_remote_verification")
+        remote_sha, done = _streaming_hash(temp_remote,
+                                           _hash_budget(lib))
+        if not done:
+            raise ValueError(
+                "remote checksum verification inconclusive "
+                "(streaming budget)")
+        local_sha, done = _streaming_hash(plan["temp_path"],
+                                          _hash_budget(lib))
+        if not done:
+            raise ValueError(
+                "local archive checksum verification "
+                "inconclusive (streaming budget)")
+        if remote_sha != local_sha:
+            raise ValueError(
+                "remote checksum mismatch: uploaded bytes hash "
+                f"{remote_sha}, local archive hashes "
+                f"{local_sha}; no remote_verify will be "
+                "appended and the source is untouched")
+        try:
+            os.link(temp_remote, remote_path)
+        except FileExistsError:
+            raise ValueError(
+                f"remote object already exists: {remote_path}; "
+                "refusing to overwrite a remote archive")
+        os.remove(temp_remote)
+        fsync_dir(target_dir)
+    except BaseException:
+        try:
+            if os.path.exists(temp_remote):
+                os.remove(temp_remote)
+                fsync_dir(target_dir)
+        except OSError:
+            pass
+        raise
+    from urllib.parse import quote
+    return {"remote_path": remote_path,
+            "remote_uri": "file://" + quote(remote_path),
+            "remote_sha256": remote_sha}
+
+
+def _frozen_commit_guard(lib, dry_run_id, final_path,
+                         archive_sha):
+    """A Frozen transition_commit is INVALID unless the
+    immediately preceding valid transition state for that
+    dry-run includes a remote_verify with verified true and a
+    non-null remote_sha256 (SKILL.md step 4). Enforced here
+    against the journal, not merely by construction: the
+    latest prepare for this dry-run naming this final archive
+    must be followed by a remote_verify for the same archive
+    whose remote_sha256 equals the archive checksum being
+    committed. Returns an error string or None."""
+    events = _journal_events(lib)
+    prepare_at = None
+    for index, ev in enumerate(events):
+        pay = ev.get("payload") or {}
+        if ev.get("event_type") == "transition_prepare" \
+                and pay.get("dry_run_id") == dry_run_id \
+                and pay.get("final_archive_path") == final_path:
+            prepare_at = index
+    if prepare_at is None:
+        return ("no transition_prepare for this dry-run names "
+                "the final archive; Frozen commit refused")
+    for ev in events[prepare_at + 1:]:
+        pay = ev.get("payload") or {}
+        if ev.get("event_type") == "remote_verify" \
+                and pay.get("archive_path") == final_path \
+                and pay.get("verified") is True \
+                and pay.get("remote_sha256") \
+                and pay.get("remote_sha256") == archive_sha:
+            return None
+    return ("no verified remote_verify with matching "
+            "remote_sha256 precedes this Frozen commit; the "
+            "commit would be invalid and is refused")
+
+
+def _publish_frozen(lib, plan, doc, remote):
+    """D2 under one L1 hold, exact spec order: revalidate
+    (including destination identity and the D1 remote
+    checksum, re-read now); append remote_verify; rebuild and
+    verify it appears; publish the local archive; guard, then
+    append transition_commit; rebuild and verify; snapshot
+    journal+catalog into backups/ strictly newer than the
+    commit; remove the cold source archive under the
+    shared-archive rule; verify absence; append
+    transition_source_removed; rebuild. Returns
+    (group_result, events)."""
+    dry_run_id = plan["dry_run_id"]
+    events = []
+    group = {"from_tier": plan["from_tier"],
+             "to_tier": plan["to_tier"],
+             "entities": [c["entity_id"]
+                          for c in plan["candidates"]],
+             "prepare_event_id": plan["prepare_event_id"],
+             "remote_uri": remote["remote_uri"],
+             "remote_sha256": remote["remote_sha256"],
+             "result": "failed"}
+    commit_items = [{
+        "entity_id": c["entity_id"],
+        "source_sha256": c["expected_source_sha256"],
+        "original_path": c["path"],
+    } for c in plan["candidates"]]
+
+    def fail(phase, reason, result="failed"):
+        _discard_temp(plan)
+        items = [{"entity_id": c["entity_id"], "reason": reason}
+                 for c in plan["candidates"]]
+        ev = _append_transition_fail(
+            lib, dry_run_id, items, phase, reason)
+        events.append(ev["event_id"])
+        lib.rebuild_catalog()
+        group["result"] = result
+        group["reason"] = reason
+        return group, events
+
+    with lib.lock():
+        state = lib.replay()
+        if state["incomplete"]:
+            group["reason"] = ("catalog "
+                               "incomplete_unsupported_schema; "
+                               "source untouched, temp archive "
+                               "left for recovery")
+            return group, events
+        problems = _revalidate_plan(lib, plan, doc, state)
+        # Destination identity: policy identity is already
+        # revalidated, so the target cannot have changed; the
+        # remote object itself is re-read and re-hashed now.
+        try:
+            target_dir = _frozen_remote_target(lib)
+            if os.path.dirname(remote["remote_path"]) \
+                    != target_dir:
+                problems.append(
+                    "remote destination identity changed since "
+                    "upload")
+        except CliBlocked as exc:
+            problems.extend(exc.risks)
+        remote_sha, done = _streaming_hash(
+            remote["remote_path"], _hash_budget(lib)) \
+            if os.path.isfile(remote["remote_path"]) \
+            else (None, False)
+        if not done:
+            problems.append(
+                "remote object missing or checksum verification "
+                "inconclusive at revalidation")
+        elif remote_sha != remote["remote_sha256"]:
+            problems.append(
+                "remote checksum changed since D1 verification")
+        temp_sha, done = _streaming_hash(plan["temp_path"],
+                                         _hash_budget(lib))
+        if not done or temp_sha != remote["remote_sha256"]:
+            problems.append(
+                "local archive checksum does not match the "
+                "verified remote checksum")
+        if problems:
+            return fail(
+                "revalidation",
+                "; ".join(problems)
+                + f"; uploaded remote object left in place at "
+                  f"{remote['remote_path']} (orphan, named, "
+                  "not deleted)")
+        # G3: frozen_transition gate at the D2 point.
+        require_capability("frozen_transition")
+        FP.hit("frozen.after_remote_verification_before_remote_verify_event")
+        ev = lib._append_unlocked(
+            "remote_verify", _transition_envelope(commit_items),
+            {"archive_path": plan["final_path"],
+             "remote_uri": remote["remote_uri"],
+             "remote_sha256": remote["remote_sha256"],
+             "verified": True})
+        events.append(ev["event_id"])
+        group["remote_verify_event_id"] = ev["event_id"]
+        state2 = lib.rebuild_catalog()
+        verified = not state2["incomplete"] and (
+            (state2.get("remote_verified") or {}).get(
+                plan["final_path"]) or {}).get(
+                    "verified") is True
+        if not verified:
+            group["result"] = "partial"
+            group["reason"] = ("remote_verify not visible in "
+                               "rebuilt catalog; source not "
+                               "removed, local archive not "
+                               "published")
+            return group, events
+        FP.hit("frozen.after_remote_verify_before_commit")
+        os.rename(plan["temp_path"], plan["final_path"])
+        fsync_dir(os.path.dirname(plan["final_path"]))
+        FP.hit("transition.after_publication_before_commit")
+        archive_sha = sha256_file(plan["final_path"])
+        guard = _frozen_commit_guard(
+            lib, dry_run_id, plan["final_path"], archive_sha)
+        if guard:
+            return fail("commit", guard, result="partial")
+        ev = lib._append_unlocked(
+            "transition_commit",
+            _transition_envelope(commit_items),
+            {"dry_run_id": dry_run_id,
+             "from_tier": plan["from_tier"],
+             "to_tier": plan["to_tier"],
+             "archive_path": plan["final_path"],
+             "archive_sha256": archive_sha,
+             "items": commit_items})
+        events.append(ev["event_id"])
+        group["commit_event_id"] = ev["event_id"]
+        group["archive_path"] = plan["final_path"]
+        group["archive_sha256"] = archive_sha
+        FP.hit("transition.after_commit_before_rebuild")
+        state3 = lib.rebuild_catalog()
+        verified = not state3["incomplete"] and all(
+            (state3["records"].get(c["entity_id"]) or {}).get(
+                "archive_path") == plan["final_path"]
+            and (state3["records"].get(c["entity_id"]) or {}).get(
+                "tier") == "Frozen"
+            for c in plan["candidates"])
+        if not verified:
+            group["result"] = "partial"
+            group["reason"] = ("committed Frozen transition not "
+                               "visible in rebuilt catalog; "
+                               "source not removed")
+            return group, events
+        FP.hit("frozen.after_commit_before_backup")
+        try:
+            backup_paths = _snapshot_backup(lib, dry_run_id)
+        except (ValueError, OSError) as exc:
+            # Commit without snapshot is BLOCKED_REQUIRES_
+            # OPERATOR; source removal does not proceed and
+            # the snapshot is completed explicitly, never
+            # silently (doctor names the state).
+            group["result"] = "partial"
+            group["reason"] = (
+                f"Frozen commit durable but backup snapshot "
+                f"failed: {exc}; BLOCKED_REQUIRES_OPERATOR, "
+                "complete it with backup complete before new "
+                "Frozen work; cold source retained")
+            group["classification"] = \
+                "BLOCKED_REQUIRES_OPERATOR"
+            return group, events
+        group["backup_paths"] = backup_paths
+        FP.hit("transition.after_rebuild_before_source_removal")
+        # Cold source removal under the shared-archive rule:
+        # a bundle whose sharers are not all in this group is
+        # retained intact (the eligible members were repackaged
+        # into the dedicated Frozen archive); a bundle fully
+        # covered is removed.
+        state4 = lib.replay()
+        removal_problems = []
+        delete_paths = []
+        retained = []
+        for pit in plan["prepare_items"]:
+            src = pit["source_path"]
+            sharers = {eid for eid, rec
+                       in state4["records"].items()
+                       if rec.get("archive_path") == src
+                       and not rec.get("deleted")}
+            if sharers - plan["group_ids"]:
+                if src not in retained:
+                    retained.append(src)
+                continue
+            if src not in delete_paths:
+                delete_paths.append(src)
+        removed_paths = []
+        for index, src in enumerate(delete_paths):
+            if index >= 1 or len(delete_paths) == 1:
+                FP.hit("transition.during_multi_source_removal")
+            if not os.path.exists(src):
+                continue
+            try:
+                os.remove(src)
+                _fsync_parent(src)
+                removed_paths.append(src)
+            except OSError as exc:
+                removal_problems.append(
+                    f"source removal failed for {src}: {exc}")
+        for src in delete_paths:
+            if os.path.exists(src) and src not in removed_paths:
+                removal_problems.append(
+                    f"source still present after removal: {src}")
+        if removal_problems:
+            reason = ("Frozen archive published, verified "
+                      "remote, and committed; cold source "
+                      "retained: "
+                      + "; ".join(removal_problems))
+            items = [{"entity_id": c["entity_id"],
+                      "reason": reason}
+                     for c in plan["candidates"]]
+            ev = _append_transition_fail(
+                lib, dry_run_id, items, "source_removal", reason)
+            events.append(ev["event_id"])
+            lib.rebuild_catalog()
+            group["result"] = "partial"
+            group["reason"] = reason
+            group["removed_paths"] = removed_paths
+            group["retained_shared_archives"] = retained
+            return group, events
+        FP.hit("transition.after_removal_before_source_"
+               "removed_event")
+        ev = lib._append_unlocked(
+            "transition_source_removed",
+            _transition_envelope(commit_items),
+            {"archive_path": plan["final_path"],
+             "removed_paths": removed_paths,
+             "items": [{"entity_id": c["entity_id"],
+                        "original_path": c["path"]}
+                       for c in plan["candidates"]]})
+        events.append(ev["event_id"])
+        group["source_removed_event_id"] = ev["event_id"]
+        group["removed_paths"] = removed_paths
+        group["retained_shared_archives"] = retained
+        lib.rebuild_catalog()
+        group["result"] = "completed"
+        return group, events
+
+
+def _execute_deletion_locked(lib, doc, args):
+    """D4 execute deletion. Caller holds L1 and has just consumed
+    the dry-run. Every item is revalidated against the frozen
+    expectations before anything is removed (all verdicts
+    before any deletion, as in B4); skipped items are closed
+    with transition_fail so recovery never has to guess. G3
+    (deletion capability + deletion_enabled) is enforced
+    immediately before physical removal. Removal is verified
+    absent, then one tombstone per entity is appended and the
+    catalog rebuilt. Deletion is never silent and never a side
+    effect; a reheat since dry-run creation changes the
+    governing event and stale-skips the item -- the earlier
+    approval never carries across reheat."""
+    dry_run_id = doc["dry_run_id"]
+    candidates = doc["candidates"]
+    group_ids = {c["entity_id"] for c in candidates}
+    state = lib.replay()
+    events = _journal_events(lib)
+    latest_state_defining = {}
+    for ev in events:
+        if ev.get("event_type") in (
+                "create", "update", "reheat", "checksum_backfill",
+                "transition_commit", "suspect_clear", "pin",
+                "unpin"):
+            latest_state_defining[ev.get("entity_id")] = \
+                ev.get("event_type")
+        if ev.get("event_type") == "transition_commit":
+            for it in (ev.get("payload") or {}).get("items", []):
+                latest_state_defining[it["entity_id"]] = \
+                    "transition_commit"
+    eligible, skipped = [], []
+    for cand in candidates:
+        eid = cand["entity_id"]
+        rec = state["records"].get(eid)
+        reasons = []
+        if rec is None:
+            reasons.append("no catalog record")
+            skipped.append({"entity_id": eid,
+                            "reason": "; ".join(reasons)})
+            continue
+        if state["evaluated"].get(eid) != \
+                cand["evaluated_event_id"]:
+            if latest_state_defining.get(eid) == "reheat":
+                reasons.append(
+                    "entity was reheated after this deletion "
+                    "dry-run was created; the approval does not "
+                    "carry across reheat and a new deletion "
+                    "dry-run is required")
+            else:
+                reasons.append(
+                    "governing event changed since dry-run")
+        if rec.get("sha256") != cand["expected_source_sha256"]:
+            reasons.append("recorded checksum differs from "
+                           "frozen expectation")
+        if rec.get("size") != cand["expected_size"]:
+            reasons.append("recorded size differs from frozen "
+                           "expectation")
+        physical = rec.get("archive_path") or \
+            rec.get("path_or_root") or ""
+        if os.path.realpath(physical) != cand["path"]:
+            reasons.append("physical path differs from frozen "
+                           "expectation")
+        reasons.extend(_delete_blockers(
+            lib, state, rec, group_ids,
+            own_dry_run_id=dry_run_id))
+        if not reasons:
+            # Current verified checksum, against the bytes
+            # themselves: zone file directly, archived member
+            # through hostile-archive validation first.
+            archive = rec.get("archive_path")
+            try:
+                if archive:
+                    manifest, kind, members = _read_manifest(
+                        lib, archive)
+                    entry = next(
+                        (e for e in manifest["entries"]
+                         if e.get("entity_id") == eid), None)
+                    member = next(
+                        (m for m in members
+                         if entry is not None and m["name"]
+                         == entry.get("archive_member")), None)
+                    if entry is None or member is None:
+                        reasons.append(
+                            "archive manifest has no member "
+                            "for this entity")
+                    else:
+                        size, sha = _stream_member(
+                            lib, archive, kind, member, None)
+                        if size != cand["expected_size"] or \
+                                sha != cand[
+                                    "expected_source_sha256"]:
+                            reasons.append(
+                                "archived member checksum "
+                                "differs from frozen "
+                                "expectation")
+                else:
+                    sha, done = _streaming_hash(
+                        cand["path"], _hash_budget(lib))
+                    if not done:
+                        reasons.append(
+                            "checksum verification "
+                            "inconclusive (streaming budget)")
+                    elif sha != cand["expected_source_sha256"]:
+                        reasons.append(
+                            "file checksum changed since "
+                            "dry-run")
+            except (ValueError, OSError) as exc:
+                reasons.append(f"verification refused: {exc}")
+        if reasons:
+            skipped.append({"entity_id": eid,
+                            "reason": "; ".join(reasons)})
+        else:
+            eligible.append(cand)
+    appended = []
+    if skipped:
+        ev = _append_transition_fail(
+            lib, dry_run_id, skipped, "revalidation",
+            "deletion candidate stale or blocked at execution")
+        appended.append(ev["event_id"])
+    deletions = []
+    removal_failed = []
+    if eligible:
+        # G3 immediately before physical removal.
+        require_capability("deletion")
+        _deletion_precondition(lib)
+        delete_paths = []
+        for cand in eligible:
+            if cand["path"] not in delete_paths:
+                delete_paths.append(cand["path"])
+        removed_paths = []
+        failed_paths = {}
+        for path in delete_paths:
+            try:
+                os.remove(path)
+                _fsync_parent(path)
+                removed_paths.append(path)
+            except OSError as exc:
+                failed_paths[path] = str(exc)
+        for path in delete_paths:
+            if os.path.exists(path) and \
+                    path not in failed_paths:
+                failed_paths[path] = "still present after removal"
+        FP.hit("delete.after_removal_before_tombstone")
+        reason_text = args.reason or (
+            "operator-approved deletion under dry-run "
+            + dry_run_id)
+        for cand in eligible:
+            if cand["path"] in failed_paths:
+                removal_failed.append({
+                    "entity_id": cand["entity_id"],
+                    "reason": "physical removal failed: "
+                              + failed_paths[cand["path"]]})
+                continue
+            ev = lib._append_unlocked(
+                "tombstone", cand["entity_id"],
+                {"reason": reason_text,
+                 "dry_run_id": dry_run_id,
+                 "removed_path": cand["path"]})
+            appended.append(ev["event_id"])
+            deletions.append({
+                "entity_id": cand["entity_id"],
+                "tombstone_event_id": ev["event_id"],
+                "removed_path": cand["path"]})
+        if removal_failed:
+            ev = _append_transition_fail(
+                lib, dry_run_id, removal_failed, "deletion",
+                "physical removal failed; no tombstone "
+                "appended for these items")
+            appended.append(ev["event_id"])
+    lib.rebuild_catalog()
+    risks = [f"skipped {item['entity_id']}: {item['reason']}"
+             for item in skipped]
+    risks += [f"removal failed {item['entity_id']}: "
+               f"{item['reason']}" for item in removal_failed]
+    if deletions and not skipped and not removal_failed:
+        result = "completed"
+    elif deletions:
+        result = "partial"
+    else:
+        result = "blocked"
+    return envelope(
+        result, "execute", events=appended,
+        entities=[d["entity_id"] for d in deletions],
+        risks=risks,
+        next_action=("dry-run create" if result == "blocked"
+                     else None),
+        **{"dry_run_id": dry_run_id, "consumed": True,
+           "approved_by": args.approved_by,
+           "deletions": deletions,
+           "removed_paths": sorted(
+               {d["removed_path"] for d in deletions}),
+           "skipped": skipped})
+
+
+def cmd_backup_complete(lib, args):
+    """Explicit operator completion of a Frozen backup snapshot
+    (pk-000415 row D2): a Frozen commit without its complete
+    snapshot (both journal and catalog halves; partial
+    coverage is debt) is BLOCKED_REQUIRES_OPERATOR and blocks
+    new Frozen work until the operator completes it here, with
+    confirmation naming the dry-run and the approver. Under
+    that confirmation a missing half is written and a
+    non-covering half is replaced atomically, each named in
+    the envelope risks; a covering half is never overwritten.
+    Never completed silently by recovery or by the next Frozen
+    transition."""
+    missing = [name for name, value in (
+        ("--confirm-dry-run", args.confirm_dry_run),
+        ("--approved-by", args.approved_by)) if not value]
+    if missing:
+        raise CliBlocked(
+            ["backup complete requires explicit confirmation "
+             "naming the dry-run ID and the approver; missing: "
+             + ", ".join(missing)],
+            next_action="backup complete")
+    if args.confirm_dry_run != args.dry_run:
+        raise CliBlocked(
+            ["--confirm-dry-run does not name the dry-run "
+             "whose backup is being completed"])
+    require_capability("frozen_transition")
+    require_active(lib, "backup complete")
+
+    def body(lib, state):
+        events = _journal_events(lib)
+        commits = _frozen_commits_by_dry_run(events).get(
+            args.dry_run) or []
+        if not commits:
+            raise CliBlocked(
+                [f"no Frozen transition_commit for dry-run "
+                 f"{args.dry_run}; nothing to complete"])
+        commit = commits[-1]
+        if args.dry_run not in _frozen_backup_debt(lib, events):
+            raise CliBlocked(
+                [f"backup snapshot for dry-run {args.dry_run} "
+                 "already covers its Frozen commit (journal "
+                 "and catalog halves); refusing to overwrite "
+                 "it"])
+        try:
+            paths, actions = _complete_backup_snapshot(
+                lib, args.dry_run, commits)
+        except (ValueError, OSError) as exc:
+            raise CliBlocked(
+                [f"backup snapshot failed: {exc}; remedy: "
+                 "remove or repair the obstructing snapshot "
+                 "path under backups/ for dry-run "
+                 f"{args.dry_run}, then re-run backup complete "
+                 "with the same explicit confirmation"],
+                next_action="backup complete")
+        return {"events": [], "entities": [],
+                "risks": ["late backup completion: snapshot "
+                          "taken by explicit operator action "
+                          "after the Frozen commit, not inside "
+                          "the transition"] + actions,
+                "extra": {"dry_run_id": args.dry_run,
+                          "commit_event_id":
+                              commit["event_id"],
+                          "backup_paths": paths,
+                          "approved_by": args.approved_by}}
+
+    return transact(lib, "backup complete", body,
+                    gate="frozen_transition")
+
 def cmd_execute(lib, args):
     """C2-C6 execute: consume the dry-run atomically, then run
     each group through prepare (L1), build+verify (lease, no
@@ -3733,16 +5209,29 @@ def cmd_execute(lib, args):
     doc, error = _read_dry_run_doc(lib, dry_run_id)
     if error:
         raise CliBlocked([error], next_action="dry-run create")
-    for action in sorted({c["proposed_action"]
-                          for c in doc["candidates"]}):
-        if action not in TIER_GATE:
+    actions = {c["proposed_action"] for c in doc["candidates"]}
+    for action in sorted(actions):
+        if action not in ACTION_GATE:
             raise CliBlocked(
-                [f"dry-run action {action!r} has no command "
-                 "surface in this CLI build; frozen/deletion are "
-                 "Release D (pk-000414 D6) and this dry-run was "
-                 "not consumed"])
-        require_capability(TIER_GATE[action])  # G2, pre-lock
+                [f"dry-run action {action!r} is not a known "
+                 "action in this CLI build and this dry-run "
+                 "was not consumed"])
+        require_capability(ACTION_GATE[action])  # G2, pre-lock
+    if len(actions) != 1:
+        raise CliBlocked(
+            ["dry-run mixes actions "
+             + ", ".join(sorted(actions))
+             + "; one approval authorizes one action and this "
+               "dry-run was not consumed"])
+    action = next(iter(actions))
     require_active(lib, "execute")
+    # Release D preconditions are checked before consumption so
+    # a refused execution never burns the approval.
+    if action == "Frozen":
+        _frozen_remote_target(lib)
+        _require_no_frozen_backup_debt(lib)
+    elif action == "delete":
+        _deletion_precondition(lib)
     now = datetime.now(timezone.utc)
     events, skipped = [], []
     with lib.lock():
@@ -3758,6 +5247,8 @@ def cmd_execute(lib, args):
                    "groups": []})
         doc = _consume_dry_run_locked(lib, dry_run_id, now)
         FP.hit("execute.after_consume_before_prepare")
+        if action == "delete":
+            return _execute_deletion_locked(lib, doc, args)
         state = lib.replay()
         groups, skipped = _partition_candidates(
             lib, state, doc["candidates"],
@@ -3795,9 +5286,21 @@ def cmd_execute(lib, args):
                 _build_archive(lib, plan, stored=True)
                 _verify_built_archive(lib, plan)
             FP.hit("transition.after_verification_before_publication")
+            remote = None
+            if plan["to_tier"] == "Frozen":
+                # D1 under the lease: upload + remote verify,
+                # nothing appended.
+                remote = _upload_frozen(lib, plan)
         except (ValueError, OSError) as exc:
-            reason = f"archive build/verification failed: {exc}"
-            events.extend(_fail_plan(lib, plan, "build", reason))
+            if plan["to_tier"] == "Frozen" and \
+                    "remote" in str(exc):
+                phase = "remote_upload"
+                reason = f"Frozen upload/verification failed: {exc}"
+            else:
+                phase = "build"
+                reason = (f"archive build/verification failed: "
+                          f"{exc}")
+            events.extend(_fail_plan(lib, plan, phase, reason))
             group_results.append({
                 "from_tier": key[1], "to_tier": key[0],
                 "entities": [c["entity_id"]
@@ -3805,7 +5308,12 @@ def cmd_execute(lib, args):
                 "prepare_event_id": plan["prepare_event_id"],
                 "result": "failed", "reason": reason})
             continue
-        group, group_events = _publish_commit_remove(lib, plan, doc)
+        if plan["to_tier"] == "Frozen":
+            group, group_events = _publish_frozen(
+                lib, plan, doc, remote)
+        else:
+            group, group_events = _publish_commit_remove(
+                lib, plan, doc)
         events.extend(group_events)
         group_results.append(group)
         if group["result"] in ("completed", "partial") and \
@@ -4014,7 +5522,7 @@ def cmd_reheat(lib, args):
 def build_parser():
     p = argparse.ArgumentParser(
         prog=CLI_NAME,
-        description="Artifact Lorekeeper v2 CLI (Release A+B+C). "
+        description="Artifact Lorekeeper v2 CLI (Release A+B+C+D). "
                     "Every command prints one JSON envelope.")
     p.add_argument("--home", default=None,
                    help="library home (default: "
@@ -4146,7 +5654,8 @@ def build_parser():
     sp = sub.add_parser("dry-run")
     drsub = sp.add_subparsers(dest="dry_run_command", required=True)
     sp2 = drsub.add_parser("create")
-    sp2.add_argument("--action", choices=["warm", "cold"],
+    sp2.add_argument("--action",
+                     choices=["warm", "cold", "frozen", "delete"],
                      required=True)
     sp2.add_argument("entity_ids", nargs="+")
 
@@ -4154,6 +5663,16 @@ def build_parser():
     sp.add_argument("--dry-run", required=True)
     sp.add_argument("--confirm-dry-run", default=None)
     sp.add_argument("--approved-by", default=None)
+    sp.add_argument("--reason", default=None,
+                    help="deletion reason recorded in the "
+                         "tombstone (delete dry-runs only)")
+
+    sp = sub.add_parser("backup")
+    bsub = sp.add_subparsers(dest="backup_command", required=True)
+    sp2 = bsub.add_parser("complete")
+    sp2.add_argument("--dry-run", required=True)
+    sp2.add_argument("--confirm-dry-run", default=None)
+    sp2.add_argument("--approved-by", default=None)
 
     sp = sub.add_parser("reheat")
     sp.add_argument("entity_id")
@@ -4224,6 +5743,8 @@ def dispatch(lib, args):
         return cmd_dry_run_create(lib, args)
     if cmd == "execute":
         return cmd_execute(lib, args)
+    if cmd == "backup":
+        return cmd_backup_complete(lib, args)
     if cmd == "reheat":
         return cmd_reheat(lib, args)
     if cmd == "search":
