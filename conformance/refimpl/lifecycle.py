@@ -1,6 +1,11 @@
-"""Lifecycle mechanics for the artifact-lorekeeper reference implementation:
-dry-runs (creation + atomic consumption), the two-level-locking
-transition state machine, reheating, deletion, and crash recovery.
+"""NON-AUTHORITATIVE pre-CLI spec-mechanics reference.
+
+This module preserves lifecycle mechanics (dry-runs, transitions,
+reheating, deletion, and crash recovery) for conformance fixtures.
+It is NOT an authority and must not be used to mutate a library.
+Per pk-000414 D2 there are no dual authorities: cli.py is the sole
+writer, and Release C lifecycle semantics live there. Where this
+module and cli.py diverge, cli.py governs.
 """
 
 import io
