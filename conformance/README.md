@@ -92,6 +92,10 @@ conformance/
                           fixity audit, suspect clear, supersede,
                           transition recovery, card reproject,
                           crash fixtures at the three B failpoints
+    test_g14_release_c.py G14 Release C lifecycle (C1-C7):
+                          dry-run create, execute, reheat,
+                          hostile-archive rules, capability
+                          gates, crash fixtures composing with B4
 ```
 
 ## Running
