@@ -42,6 +42,10 @@ Deliberate readings where the spec leaves the mechanism open:
 - ``intake_backlog`` coverage is its ``root``: a path under an
   outstanding backlog event's root is deferred to intake. (The event
   carries no per-file list, so the root is the only coverage signal.)
+  A later count-0 event for an ancestor root clears outstanding
+  backlogs at that root and below it, because the ancestor wave's
+  complete enumeration covered the descendant population; a count-0
+  event for a descendant never clears an ancestor backlog.
 - Drift in a swept entry that has already derived ``matched``, and drift
   in a born entry, are NOT the sweep's to repair: item 7 defines the
   sweep's drift action exhaustively for qualifying cases, so anything
@@ -146,11 +150,43 @@ def _create_paths(lib, events):
             and ev["payload"].get("path")}
 
 
+def _outstanding_backlogs(events):
+    """Outstanding intake backlogs by root, in journal order.
+
+    A positive count makes its root outstanding. A later count-0
+    event clears that root and every descendant root: it is only
+    journaled after a complete enumeration of the named root, so
+    its coverage includes descendant populations that an earlier,
+    narrower wave left outstanding. The converse is not true -- a
+    descendant count-0 event says nothing about the rest of an
+    ancestor root and therefore never clears the ancestor. Without
+    clearing, one cold-start backlog would defer its root to intake
+    forever."""
+    outstanding = {}
+    for ev in events:
+        if ev.get("event_type") != "intake_backlog":
+            continue
+        pay = ev.get("payload")
+        if not isinstance(pay, dict) or not pay.get("root"):
+            continue
+        count = pay.get("unprocessed_count")
+        if not isinstance(count, int) or isinstance(count, bool) \
+                or count < 0:
+            continue
+        root = os.path.realpath(pay["root"])
+        if count > 0:
+            outstanding[root] = pay
+        else:
+            for existing in list(outstanding):
+                if existing == root or _under(existing, root):
+                    del outstanding[existing]
+    return outstanding
+
+
 def _backlog_roots(lib, events):
-    return [ev["payload"].get("root") for ev in events
-            if ev.get("event_type") == "intake_backlog"
-            and isinstance(ev.get("payload"), dict)
-            and ev["payload"].get("root")]
+    """Roots with an OUTSTANDING intake backlog (see
+    ``_outstanding_backlogs`` for the ancestor-clearing rule)."""
+    return list(_outstanding_backlogs(events))
 
 
 def _under(path, root):
@@ -336,8 +372,13 @@ def run_sweep(lib, now=None, stability_interval=DEFAULT_STABILITY_INTERVAL,
         for path in files:
             report["scanned"] += 1
             lib._sweep_cursor = path
-            if any(_under(path, root) for root in backlog_roots):
-                # Item 10: intake's file, not the sweep's.
+            if path not in created_paths and any(
+                    _under(path, root) for root in backlog_roots):
+                # Item 10: an uncataloged file covered by an
+                # outstanding intake backlog is intake's, not the
+                # sweep's. A known entry under the same root is
+                # already cataloged and stays the sweep's business
+                # (drift refresh below).
                 report["intake_deferred"].append(path)
                 continue
             known = by_path.get(path)
