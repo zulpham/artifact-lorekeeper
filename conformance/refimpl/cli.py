@@ -20,8 +20,11 @@ supersede``, ``recover transitions``, ``project reproject``).
 Deferred rows are NOT implemented and are named as such: A21
 intake survey and A22 intake wave (the amnesty protocol is its
 own workflow), A23 checkpoint write (an optimization; replay
-stays correct without it). Releases C/D are refused by the
-capability table below, per D6/D11. A6 writer migrate arrived
+stays correct without it). Release C lifecycle Warm/Cold (rows
+C1-C7: ``dry-run create``, ``execute``, ``reheat``) is
+implemented below; Release D (frozen/deletion) is refused by
+the capability table below, per D6/D11, and has no command
+surface here. A6 writer migrate arrived
 with the stage-2 promotion gate: it is authorized only on a
 clean writer preflight (the shadow), and it authenticates the
 policy ``writer`` field through the ``writer_migration`` event
@@ -46,12 +49,17 @@ hooks under a test build are announced as ACTIVE.
 """
 
 import argparse
+import io
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tarfile
+import tempfile
 import time
-from datetime import datetime, timezone
+import zipfile
+from datetime import datetime, timedelta, timezone
 
 from .core import (BlockedError, DEFAULT_POLICY, Library, atomic_write,
                    dump_compact, fsync_dir, iso, sha256_bytes,
@@ -64,18 +72,18 @@ from schemas import registry as R
 from schemas import validate as V
 
 CLI_NAME = "artifact-lorekeeper"
-CLI_VERSION = "2.0.0-b1"
+CLI_VERSION = "2.0.0-c1"
 
-# D11 capability table for this release stage (D6): Release A and
-# B (audit/repair) capabilities are on; C (warm/cold) and D
-# (frozen/deletion) are refused until their own promotion gates
-# pass.
+# D11 capability table for this release stage (D6): Release A, B
+# (audit/repair) and C (warm/cold lifecycle) capabilities are on;
+# D (frozen/deletion) is refused until its own promotion gate
+# passes.
 CAPABILITIES = {
     "catalog": True,
     "project_index": True,
     "audit": True,
-    "warm_transition": False,
-    "cold_transition": False,
+    "warm_transition": True,
+    "cold_transition": True,
     "frozen_transition": False,
     "deletion": False,
 }
@@ -684,8 +692,59 @@ def cmd_doctor(lib, args):
                 dry_malformed += 1
     check("dry_runs", "ok",
           f"{dry_count} dry-run files, {dry_expired} expired, "
-          f"{dry_malformed} malformed (Release C/D territory; "
-          "reported, never touched, by Release A)")
+          f"{dry_malformed} malformed (reported, never touched, "
+          "by doctor)")
+
+    pending = sorted({eid for (_drid, eid)
+                      in state["pending_prepares"]})
+    check("unpaired_prepares",
+          "violation" if pending else "ok",
+          "no unpaired transition_prepare" if not pending else
+          "unpaired transition_prepare leases: "
+          + ", ".join(pending)
+          + "; reconcile before new lifecycle work",
+          classification="RECOVERABLE_AUTOMATICALLY" if pending
+          else None,
+          entities=pending,
+          safe_operations=["status", "doctor", "search"],
+          recovery="recover transitions" if pending else None)
+
+    incomplete_removal, reheated_no_event = [], []
+    for eid, rec in sorted(state["records"].items()):
+        if rec.get("kind") != "artifact" or rec.get("deleted") \
+                or not rec.get("archive_path"):
+            continue
+        if not rec.get("source_removed"):
+            incomplete_removal.append(eid)
+        else:
+            original = rec.get("path_or_root")
+            if original and os.path.isfile(original) \
+                    and rec.get("sha256") \
+                    and sha256_file(original) == rec["sha256"]:
+                reheated_no_event.append(eid)
+    check("transition_source_removal",
+          "violation" if incomplete_removal else "ok",
+          "every committed transition has its source removed"
+          if not incomplete_removal else
+          "committed without transition_source_removed: "
+          + ", ".join(incomplete_removal),
+          classification="RECOVERABLE_AUTOMATICALLY"
+          if incomplete_removal else None,
+          entities=incomplete_removal,
+          recovery="recover transitions" if incomplete_removal
+          else None)
+    check("reheat_without_event",
+          "violation" if reheated_no_event else "ok",
+          "no restored file lacks its reheat event"
+          if not reheated_no_event else
+          "original path holds the exact archived bytes with no "
+          "reheat event (crashed reheat): "
+          + ", ".join(reheated_no_event)
+          + "; reheat with confirmation completes the append",
+          classification="RECOVERABLE_AUTOMATICALLY"
+          if reheated_no_event else None,
+          entities=reheated_no_event,
+          recovery="reheat" if reheated_no_event else None)
 
     violations = [c["invariant"] for c in checks
                   if c["status"] == "violation"]
@@ -2443,13 +2502,1519 @@ def cmd_project_reproject(lib, args):
 
 
 # ---------------------------------------------------------------------
+# C1-C7 lifecycle Warm/Cold (Release C)
+# ---------------------------------------------------------------------
+#
+# Dry-run is the authorization object: it freezes expectations
+# (canonical path, entity, size, checksum, governing
+# state-defining event -- never an access event) and execution
+# compares against the frozen values, never against a possibly
+# updated catalog. Capability gates (D11) are enforced at G1
+# (dry-run create), G2 (execute consumption) and G3 (immediately
+# before physical publication in C5); the policy_sha256 binding
+# invalidates execution if policy identity changes between them.
+#
+# K-9 interim reading (matrix C2 marks the grouping shape
+# TEMPORARY): candidates execute in groups keyed by
+# (to_tier, from_tier) -- one group per target tier, split by
+# physical source tier because transition_commit carries a
+# single from_tier and B4 recovery keys its source handling on
+# it. Consumption happens once for the whole dry-run; a group
+# failure leaves earlier groups committed and the dry-run
+# consumed, reported as partial, never rolled back.
+#
+# K-6 reading: prepare never builds a probe archive under the
+# global lock. manifest_sha256 is computed from the frozen
+# expectations alone (the manifest is a pure function of them),
+# and C4 embeds exactly those manifest bytes. Source hashing at
+# prepare/C5 is revalidation, bounded by the streaming-hash
+# budget; archive building happens only under the entity lease.
+
+TIER_ORDER = {"Hot": 0, "Warm": 1, "Cold": 2, "Frozen": 3}
+ACTION_TIER = {"warm": "Warm", "cold": "Cold"}
+TIER_GATE = {"Warm": "warm_transition", "Cold": "cold_transition"}
+MANIFEST_MAX_BYTES = 16 * 1024 * 1024
+
+
+def _inside(path, root):
+    """True iff canonical path is strictly inside canonical root."""
+    if not path or not root:
+        return False
+    rp = os.path.realpath(path)
+    rr = os.path.realpath(root)
+    return rp.startswith(rr + os.sep)
+
+
+def _managed_zone(lib):
+    try:
+        return lib.policy().get("managed_zone")
+    except (OSError, ValueError):
+        return None
+
+
+def _relation_brake_blocker(state, entity_id, target_tier):
+    """Relation brake (SKILL.md): B may not sit more than one
+    tier cooler than its hottest direct-or-transitive referrer;
+    a pinned referrer counts as Hot. Unknown, suspect, or
+    temperature-inferred referrers block execution (they may be
+    listed). The candidate itself is excluded: the brake is
+    about other files depending on it."""
+    records = state["records"]
+    incoming = {}
+    for eid, rec in records.items():
+        for target in rec.get("refs") or []:
+            incoming.setdefault(target, []).append(eid)
+    seen = {entity_id}
+    stack = list(incoming.get(entity_id, []))
+    hottest = None
+    while stack:
+        ref = stack.pop()
+        if ref in seen:
+            continue
+        seen.add(ref)
+        rec = records.get(ref)
+        if rec is None or rec.get("trust_state") != "ok" \
+                or rec.get("temperature_inferred"):
+            return "relation_brake_unresolved"
+        tier = "Hot" if rec.get("pinned") else rec.get("tier")
+        if tier not in TIER_ORDER:
+            return "relation_brake_unresolved"
+        if hottest is None or TIER_ORDER[tier] < TIER_ORDER[hottest]:
+            hottest = tier
+        stack.extend(incoming.get(ref, []))
+    if hottest is not None and \
+            TIER_ORDER[target_tier] > TIER_ORDER[hottest] + 1:
+        return "relation_brake"
+    return None
+
+
+def _candidate_blockers(lib, state, rec, target_tier, group_ids,
+                        own_dry_run_id=None):
+    """The C1 blocker set, recomputed identically at execute
+    partition, prepare, and C5 revalidation. Listing a candidate
+    with blockers is always allowed; executing one never is."""
+    blockers = []
+    eid = rec["entity_id"]
+    if rec.get("kind") == "project":
+        blockers.append("project_file")
+    if rec.get("deleted"):
+        blockers.append("deleted")
+    if rec.get("trust_state") != "ok":
+        blockers.append("suspect")
+    if rec.get("pinned"):
+        blockers.append("pinned")
+    if rec.get("temperature_inferred"):
+        blockers.append("temperature_inferred")
+    if rec.get("hash_status") not in ("baseline_recorded", "matched"):
+        blockers.append(f"hash_status:{rec.get('hash_status')}")
+    for (drid, pending_eid) in state["pending_prepares"]:
+        if pending_eid == eid and drid != own_dry_run_id:
+            blockers.append("leased")
+            break
+    if rec.get("kind") != "project":
+        archive = rec.get("archive_path")
+        if archive:
+            tier = rec.get("tier")
+            if tier == target_tier:
+                blockers.append("already_at_target_tier")
+            elif TIER_ORDER.get(tier, 0) > TIER_ORDER[target_tier]:
+                blockers.append("past_target_tier")
+            if not _inside(archive, lib.home):
+                blockers.append("archive_outside_library_home")
+            if os.path.islink(archive):
+                blockers.append("archive_is_symlink")
+            elif not os.path.isfile(archive):
+                blockers.append("source_missing")
+            sharers = {other for other, orec
+                       in state["records"].items()
+                       if orec.get("archive_path") == archive
+                       and not orec.get("deleted")}
+            if sharers - set(group_ids):
+                blockers.append("shared_archive")
+        else:
+            path = rec.get("path_or_root")
+            if not _inside(path, _managed_zone(lib)):
+                blockers.append("outside_managed_zone")
+            if path and os.path.islink(path):
+                blockers.append("source_is_symlink")
+            elif not path or not os.path.isfile(path):
+                blockers.append("source_missing")
+    brake = _relation_brake_blocker(state, eid, target_tier)
+    if brake:
+        blockers.append(brake)
+    return blockers
+
+
+def _evaluate_candidate(lib, state, entity_id, target_tier, group_ids):
+    rec = state["records"][entity_id]
+    path = rec.get("path_or_root") or ""
+    return {
+        "entity_id": entity_id,
+        "path": os.path.realpath(path) if path else path,
+        "evaluated_event_id": state["evaluated"].get(entity_id),
+        "expected_source_sha256": rec.get("sha256"),
+        "expected_size": rec.get("size"),
+        "current_tier": rec.get("tier"),
+        "proposed_action": target_tier,
+        "bytes": rec.get("size") or 0,
+        "blockers": _candidate_blockers(
+            lib, state, rec, target_tier, group_ids),
+    }
+
+
+def _dry_run_path(lib, dry_run_id):
+    return os.path.join(lib.home, "dry-runs", f"{dry_run_id}.json")
+
+
+def _valid_dry_run_id(dry_run_id):
+    return bool(dry_run_id) and "/" not in dry_run_id \
+        and "\\" not in dry_run_id and ".." not in dry_run_id \
+        and "\x00" not in dry_run_id
+
+
+def _read_dry_run_doc(lib, dry_run_id):
+    """(doc, error): read + schema-validate a dry-run document.
+    The ID is never trusted as a path component."""
+    if not _valid_dry_run_id(dry_run_id):
+        return None, f"malformed dry-run ID: {dry_run_id!r}"
+    path = _dry_run_path(lib, dry_run_id)
+    if not os.path.isfile(path):
+        return None, f"dry-run {dry_run_id} missing"
+    try:
+        with open(path, "rb") as fh:
+            doc = json.loads(fh.read().decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None, f"dry-run {dry_run_id} malformed"
+    errors = V.validate(doc, V.load_schema("dry-run.schema.json"))
+    if errors:
+        return None, (f"dry-run {dry_run_id} fails schema "
+                      f"validation: {errors[0]}")
+    if doc.get("dry_run_id") != dry_run_id:
+        return None, "dry-run ID mismatch"
+    return doc, None
+
+
+def cmd_dry_run_create(lib, args):
+    """C1 dry-run create: freeze expectations under L1, write the
+    dry-run atomically, append nothing. Any candidate may be
+    listed with its blockers, including inferred and unverified
+    entries; a dry-run authorizes nothing."""
+    target_tier = ACTION_TIER[args.action]
+    require_capability(TIER_GATE[target_tier])  # G1
+    require_active(lib, "dry-run create")
+    entity_ids = list(args.entity_ids or [])
+    if not entity_ids:
+        raise CliBlocked(
+            ["dry-run create requires at least one entity ID; the "
+             "approval object must name its candidates"],
+            next_action="dry-run create")
+    if len(set(entity_ids)) != len(entity_ids):
+        raise CliBlocked(
+            ["duplicate entity IDs in dry-run create; the "
+             "approval object must name each candidate once"])
+    with lib.lock():
+        state = lib.replay()
+        if state["incomplete"]:
+            return envelope(
+                "blocked", "dry-run create",
+                risks=["catalog incomplete_unsupported_schema at "
+                       f"journal line {state['unsupported_at']}; "
+                       "mutation blocked"],
+                next_action="doctor")
+        unknown = [eid for eid in entity_ids
+                   if eid not in state["records"]]
+        if unknown:
+            raise CliBlocked(
+                ["unknown entities cannot be listed in a dry-run: "
+                 + ", ".join(unknown)])
+        ttl = lib.policy().get("dry_run_ttl_seconds")
+        if not isinstance(ttl, int) or isinstance(ttl, bool) \
+                or ttl <= 0:
+            raise CliBlocked(
+                ["policy dry_run_ttl_seconds is missing or not a "
+                 "positive integer; refusing to mint a dry-run "
+                 "with an undefined expiry"])
+        now = datetime.now(timezone.utc)
+        candidates = [
+            _evaluate_candidate(lib, state, eid, target_tier,
+                                set(entity_ids))
+            for eid in entity_ids]
+        dry_dir = os.path.join(lib.home, "dry-runs")
+        os.makedirs(dry_dir, exist_ok=True)
+        for _attempt in range(10):
+            dry_run_id = "DR-" + now.strftime("%Y%m%dT%H%M%SZ") \
+                + "-" + os.urandom(8).hex()
+            if not os.path.exists(_dry_run_path(lib, dry_run_id)):
+                break
+        else:
+            raise CliBlocked(
+                ["could not mint a unique dry-run ID"])
+        doc = {
+            "dry_run_id": dry_run_id,
+            "created_ts": iso(now),
+            "expires_ts": iso(now + timedelta(seconds=ttl)),
+            "policy_sha256": lib.policy_sha256(),
+            "consumed": False,
+            "candidates": candidates,
+        }
+        atomic_write(_dry_run_path(lib, dry_run_id),
+                     (dump_compact(doc) + "\n").encode("utf-8"),
+                     fp_after_fsync="dryrun.after_write_before_fsync")
+    blocked = [c["entity_id"] for c in candidates if c["blockers"]]
+    risks = []
+    if blocked:
+        risks.append(
+            "candidates listed with blockers (not executable): "
+            + ", ".join(
+                f"{c['entity_id']} [{', '.join(c['blockers'])}]"
+                for c in candidates if c["blockers"]))
+    return envelope(
+        "completed", "dry-run create", entities=entity_ids,
+        risks=risks,
+        next_action=(f"execute --dry-run {dry_run_id}"
+                     if len(blocked) < len(candidates) else None),
+        **{"dry_run_id": dry_run_id,
+           "expires_ts": doc["expires_ts"],
+           "candidates": candidates})
+
+
+def _consume_dry_run_locked(lib, dry_run_id, now):
+    """C2 consumption, caller holds L1, in exact matrix order:
+    validate schema/ID/expiry/policy checksum/consumed:false;
+    write unique temp with consumed:true preserving every other
+    field; fsync temp; atomic rename; fsync dry-runs/; read back
+    and verify consumed:true. Any failure blocks all execution
+    and consumes nothing."""
+    doc, error = _read_dry_run_doc(lib, dry_run_id)
+    if error:
+        raise CliBlocked([error], next_action="dry-run create")
+    actions = {c["proposed_action"] for c in doc["candidates"]}
+    for action in sorted(actions):
+        if action not in TIER_GATE:
+            raise CliBlocked(
+                [f"dry-run action {action!r} has no command "
+                 "surface in this CLI build; frozen/deletion are "
+                 "Release D (pk-000414 D6) and this dry-run was "
+                 "not consumed"])
+        require_capability(TIER_GATE[action])  # G2
+    if doc.get("consumed"):
+        raise CliBlocked(
+            [f"dry-run {dry_run_id} already consumed; a consumed "
+             "dry-run can never execute twice"],
+            next_action="dry-run create")
+    try:
+        expires = datetime.strptime(
+            doc["expires_ts"], "%Y-%m-%dT%H:%M:%SZ").replace(
+                tzinfo=timezone.utc)
+    except (ValueError, TypeError):
+        raise CliBlocked(
+            [f"dry-run {dry_run_id} has an unparseable expiry; "
+             "refusing to execute it"])
+    if expires <= now:
+        raise CliBlocked(
+            [f"dry-run {dry_run_id} expired at "
+             f"{doc['expires_ts']}; approval of an expired "
+             "dry-run is invalid"],
+            next_action="dry-run create")
+    if doc.get("policy_sha256") != lib.policy_sha256():
+        raise CliBlocked(
+            ["policy identity changed since dry-run creation; "
+             "the policy_sha256 binding invalidates this "
+             "execution and the dry-run was not consumed"],
+            next_action="dry-run create")
+    doc["consumed"] = True
+    path = _dry_run_path(lib, dry_run_id)
+    tmp = f"{path}.tmp.{os.getpid()}.{os.urandom(6).hex()}"
+    try:
+        with open(tmp, "wb") as fh:
+            fh.write((dump_compact(doc) + "\n").encode("utf-8"))
+            fh.flush()
+            FP.hit("execute.after_temp_write_before_fsync")
+            os.fsync(fh.fileno())
+        os.rename(tmp, path)
+        fsync_dir(os.path.dirname(path))
+        FP.hit("execute.after_rename_before_readback")
+        with open(path, "rb") as fh:
+            back = json.loads(fh.read().decode("utf-8"))
+    except OSError as exc:
+        raise CliBlocked(
+            [f"dry-run could not be durably marked consumed: "
+             f"{exc}; all execution blocked"])
+    if back.get("consumed") is not True:
+        raise CliBlocked(
+            ["dry-run consumption read-back failed; all "
+             "execution blocked"])
+    return back
+
+
+def _physical_from_tier(rec):
+    """The tier the bytes physically sit at: an archived entity
+    sits at its recorded tier; a zone file sits Hot whatever its
+    computed temperature says."""
+    if rec.get("archive_path"):
+        return rec.get("tier")
+    return "Hot"
+
+
+def _partition_candidates(lib, state, candidates, own_dry_run_id=None):
+    """Split dry-run candidates into executable groups and
+    skipped items, recomputed against current state and the
+    frozen expectations. Returns (groups, skipped) where groups
+    maps (to_tier, from_tier) -> [candidate] and skipped is
+    [{entity_id, reason}]. Source checksums are verified here
+    for zone files (streaming budget); archived members are
+    content-verified at C4 against the frozen checksum."""
+    group_ids = {}
+    for cand in candidates:
+        rec = state["records"].get(cand["entity_id"])
+        if rec is None:
+            continue
+        key = (cand["proposed_action"], _physical_from_tier(rec))
+        group_ids.setdefault(key, set()).add(cand["entity_id"])
+    groups, skipped = {}, []
+    for cand in candidates:
+        eid = cand["entity_id"]
+        rec = state["records"].get(eid)
+        if rec is None:
+            skipped.append({"entity_id": eid,
+                            "reason": "no catalog record"})
+            continue
+        key = (cand["proposed_action"], _physical_from_tier(rec))
+        reasons = []
+        if state["evaluated"].get(eid) != \
+                cand["evaluated_event_id"]:
+            reasons.append("governing event changed since dry-run")
+        if rec.get("sha256") != cand["expected_source_sha256"]:
+            reasons.append("recorded checksum differs from frozen "
+                           "expectation")
+        if rec.get("size") != cand["expected_size"]:
+            reasons.append("recorded size differs from frozen "
+                           "expectation")
+        if os.path.realpath(rec.get("path_or_root") or "") != \
+                cand["path"]:
+            reasons.append("canonical path differs from frozen "
+                           "expectation")
+        reasons.extend(_candidate_blockers(
+            lib, state, rec, cand["proposed_action"],
+            group_ids.get(key, {eid}),
+            own_dry_run_id=own_dry_run_id))
+        if not reasons and not rec.get("archive_path"):
+            sha, done = _streaming_hash(cand["path"],
+                                        _hash_budget(lib))
+            if not done:
+                reasons.append("source checksum verification "
+                               "inconclusive (streaming budget)")
+            elif sha != cand["expected_source_sha256"]:
+                reasons.append("source checksum changed since "
+                               "dry-run")
+        if reasons:
+            skipped.append({"entity_id": eid,
+                            "reason": "; ".join(reasons)})
+        else:
+            groups.setdefault(key, []).append(cand)
+    return groups, skipped
+
+
+# ---------------- archives: hostile validation, build, verify ----
+
+def _archive_limits(lib):
+    try:
+        limits = lib.policy().get("archive_limits") or {}
+    except (OSError, ValueError):
+        limits = {}
+    defaults = {"max_members": 1000,
+                "max_expanded_bytes": 1073741824,
+                "max_compression_ratio": 100,
+                "max_extract_seconds": 30}
+    out = {}
+    for key, default in defaults.items():
+        value = limits.get(key, default)
+        out[key] = value if isinstance(value, (int, float)) \
+            and not isinstance(value, bool) and value > 0 else default
+    return out
+
+
+def _member_table(path):
+    """(kind, members) from archive headers only, before a single
+    byte is extracted. Member: {name, size, compressed_size,
+    is_dir, is_symlink, is_hardlink, is_device, encrypted, raw}.
+    Raises ValueError/OSError on an unreadable archive."""
+    if zipfile.is_zipfile(path):
+        members = []
+        with zipfile.ZipFile(path) as z:
+            for info in z.infolist():
+                mode = (info.external_attr >> 16) & 0xFFFF
+                members.append({
+                    "name": info.filename,
+                    "size": info.file_size,
+                    "compressed_size": info.compress_size,
+                    "is_dir": info.is_dir(),
+                    "is_symlink": (mode & 0o170000) == 0o120000,
+                    "is_hardlink": False,
+                    "is_device": (mode & 0o170000) in
+                                 (0o020000, 0o060000, 0o010000),
+                    "encrypted": bool(info.flag_bits & 0x1),
+                    "raw": info})
+        return "zip", members
+    if tarfile.is_tarfile(path):
+        members = []
+        with tarfile.open(path, "r:*") as t:
+            for info in t.getmembers():
+                members.append({
+                    "name": info.name,
+                    "size": info.size,
+                    "compressed_size": None,
+                    "is_dir": info.isdir(),
+                    "is_symlink": info.issym(),
+                    "is_hardlink": info.islnk(),
+                    "is_device": info.isdev() or info.isfifo(),
+                    "encrypted": False,
+                    "raw": info})
+        return "tar", members
+    raise ValueError(f"not a recognized archive: {path}")
+
+
+def _validate_members(members, limits, archive_size=None):
+    """Hostile-archive rules (SKILL.md), enforced from headers
+    BEFORE any extraction. Returns an error string or None.
+    Rule set: member-count limit; absolute paths; `..` traversal
+    components; NUL bytes; backslash separators; empty names;
+    duplicate normalized paths; case-folding collisions;
+    symlink members; hard links; device/FIFO members; directory
+    members (bundles carry regular files only); encrypted
+    members; total expanded-bytes limit; per-member and total
+    compression-ratio limits (expanded / max(compressed, 1)).
+    Tar headers do not carry per-member compressed sizes, so a
+    tar bundle's total ratio is total expanded bytes divided by
+    the archive file size supplied by the caller."""
+    if len(members) > limits["max_members"]:
+        return (f"archive has {len(members)} members, over the "
+                f"limit {limits['max_members']}")
+    seen, folded = set(), set()
+    total_expanded = 0
+    total_compressed = 0
+    compressed_unknown = False
+    for m in members:
+        name = m["name"]
+        if not name or "\x00" in name:
+            return "archive member with empty or NUL-bearing name"
+        if name.startswith("/") or name.startswith("\\"):
+            return f"archive member with absolute path: {name!r}"
+        if "\\" in name:
+            return f"archive member with backslash separator: {name!r}"
+        parts = [p for p in name.split("/") if p not in ("", ".")]
+        if any(p == ".." for p in parts):
+            return f"archive member with traversal path: {name!r}"
+        normalized = "/".join(parts)
+        if normalized in seen:
+            return f"duplicate archive member path: {name!r}"
+        if normalized.casefold() in folded:
+            return f"case-folding archive member collision: {name!r}"
+        seen.add(normalized)
+        folded.add(normalized.casefold())
+        if m["is_symlink"]:
+            return f"symlink archive member refused: {name!r}"
+        if m["is_hardlink"]:
+            return f"hard-link archive member refused: {name!r}"
+        if m["is_device"]:
+            return f"device/FIFO archive member refused: {name!r}"
+        if m["is_dir"]:
+            return f"directory archive member refused: {name!r}"
+        if m["encrypted"]:
+            return f"encrypted archive member refused: {name!r}"
+        total_expanded += m["size"]
+        if m["compressed_size"] is not None:
+            total_compressed += m["compressed_size"]
+            ratio = m["size"] / max(m["compressed_size"], 1)
+            if ratio > limits["max_compression_ratio"]:
+                return (f"archive member {name!r} compression "
+                        f"ratio {ratio:.1f} over the limit "
+                        f"{limits['max_compression_ratio']}")
+        else:
+            compressed_unknown = True
+    if total_expanded > limits["max_expanded_bytes"]:
+        return (f"archive expanded size {total_expanded} over "
+                f"the limit {limits['max_expanded_bytes']}")
+    if compressed_unknown:
+        if archive_size is None:
+            return ("archive compression ratio cannot be "
+                    "verified from member headers; archive "
+                    "file size is required")
+        ratio = total_expanded / max(archive_size, 1)
+        if ratio > limits["max_compression_ratio"]:
+            return (f"archive compression ratio {ratio:.1f} over "
+                    f"the limit {limits['max_compression_ratio']}")
+    elif total_compressed:
+        ratio = total_expanded / max(total_compressed, 1)
+        if ratio > limits["max_compression_ratio"]:
+            return (f"archive compression ratio {ratio:.1f} over "
+                    f"the limit {limits['max_compression_ratio']}")
+    return None
+
+
+def _stream_member(lib, archive_path, kind, member, sink,
+                   fp_during=None):
+    """Stream one member's bytes into sink (a binary file object)
+    with the archive_limits second line of defence: expanded-byte
+    counter and extraction-time budget enforced DURING
+    extraction. Returns (bytes_written, sha256)."""
+    import hashlib
+    limits = _archive_limits(lib)
+    deadline = time.monotonic() + limits["max_extract_seconds"]
+    hasher = hashlib.sha256()
+    total = 0
+
+    fp_pending = [fp_during]
+
+    def pump(src):
+        nonlocal total
+        while True:
+            if time.monotonic() > deadline:
+                raise ValueError("archive extraction exceeded "
+                                 "max_extract_seconds")
+            chunk = src.read(1024 * 256)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > limits["max_expanded_bytes"]:
+                raise ValueError("archive extraction exceeded "
+                                 "max_expanded_bytes")
+            hasher.update(chunk)
+            if sink is not None:
+                sink.write(chunk)
+            if fp_pending[0]:
+                FP.hit(fp_pending[0])
+                fp_pending[0] = None
+
+    if kind == "zip":
+        with zipfile.ZipFile(archive_path) as z:
+            with z.open(member["raw"], "r") as src:
+                pump(src)
+    else:
+        with tarfile.open(archive_path, "r:*") as t:
+            src = t.extractfile(member["raw"])
+            if src is None:
+                raise ValueError(
+                    f"archive member not extractable: "
+                    f"{member['name']!r}")
+            with src:
+                pump(src)
+    return total, hasher.hexdigest()
+
+
+def _read_manifest(lib, archive_path):
+    """Validate every member header first, then read and parse
+    the embedded manifest. Returns (manifest, kind, members).
+    Raises ValueError with a named reason on any refusal."""
+    kind, members = _member_table(archive_path)
+    error = _validate_members(
+        members, _archive_limits(lib),
+        archive_size=os.path.getsize(archive_path))
+    if error:
+        raise ValueError(error)
+    manifest_member = next(
+        (m for m in members if m["name"] == "manifest.json"), None)
+    if manifest_member is None:
+        raise ValueError("archive has no manifest.json member")
+    if manifest_member["size"] > MANIFEST_MAX_BYTES:
+        raise ValueError("archive manifest over the size cap")
+    buf = io.BytesIO()
+    _stream_member(lib, archive_path, kind, manifest_member, buf)
+    try:
+        manifest = json.loads(buf.getvalue().decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        raise ValueError("archive manifest is not valid JSON")
+    if not isinstance(manifest, dict) \
+            or not isinstance(manifest.get("entries"), list):
+        raise ValueError("archive manifest has no entries list")
+    return manifest, kind, members
+
+
+def _member_name(entity_id):
+    return entity_id.replace("_", "-") + ".bin"
+
+
+def _manifest_bytes(final_path, to_tier, dry_run_id, candidates,
+                    created_ts):
+    manifest = {
+        "schema_version": 1,
+        "archive_id": os.path.basename(final_path),
+        "tier": to_tier,
+        "created_ts": created_ts,
+        "dry_run_id": dry_run_id,
+        "tool": {"name": "zipfile" if to_tier == "Warm"
+                 else "tarfile+lzma",
+                 "version": "stdlib", "args": []},
+        "entries": [{
+            "entity_id": c["entity_id"],
+            "archive_member": _member_name(c["entity_id"]),
+            "original_path": c["path"],
+            "size": c["expected_size"],
+            "sha256": c["expected_source_sha256"],
+        } for c in candidates],
+    }
+    return manifest, dump_compact(manifest).encode("utf-8")
+
+
+def _copy_source_into(lib, entry, sink):
+    """Stream one entry's source bytes into sink, verifying size
+    and checksum against the frozen expectation as they pass.
+    Entry source: ("file", path) or ("member", archive, kind,
+    member). Returns bytes written; raises ValueError."""
+    import hashlib
+    hasher = hashlib.sha256()
+    total = 0
+
+    def pump(src):
+        nonlocal total
+        while True:
+            chunk = src.read(1024 * 256)
+            if not chunk:
+                break
+            total += len(chunk)
+            hasher.update(chunk)
+            sink.write(chunk)
+
+    source = entry["source"]
+    if source[0] == "file":
+        with open(source[1], "rb") as fh:
+            pump(fh)
+    else:
+        _tag, archive_path, kind, member = source
+        if kind == "zip":
+            with zipfile.ZipFile(archive_path) as z:
+                with z.open(member["raw"], "r") as src:
+                    pump(src)
+        else:
+            with tarfile.open(archive_path, "r:*") as t:
+                src = t.extractfile(member["raw"])
+                if src is None:
+                    raise ValueError(
+                        f"source archive member not extractable: "
+                        f"{member['name']!r}")
+                with src:
+                    pump(src)
+    if total != entry["size"]:
+        raise ValueError(
+            f"{entry['entity_id']}: source size {total} differs "
+            f"from frozen expectation {entry['size']}")
+    if hasher.hexdigest() != entry["sha256"]:
+        raise ValueError(
+            f"{entry['entity_id']}: source checksum differs from "
+            "frozen expectation")
+    return total
+
+
+def _build_archive(lib, plan, stored=False):
+    """C4 build: stream the bundle to the temp path, fsync it.
+    Entries are verified against frozen size/checksum as their
+    bytes pass through; any mismatch raises ValueError and the
+    caller discards the temp archive."""
+    temp_path = plan["temp_path"]
+    os.makedirs(os.path.dirname(temp_path), exist_ok=True)
+    if plan["to_tier"] == "Warm":
+        # ZIP carries per-member compression choice natively.
+        # Highly compressible content (repetitive logs) would
+        # breach the policy compression-ratio limit that the
+        # hostile-archive rules enforce on every extraction,
+        # including reheating our own bundle; such bundles are
+        # rebuilt with stored members so the bundle we publish
+        # is a bundle the rules allow us to open. Cold has no
+        # equivalent stored-member fallback: cold_format policy
+        # fixes tar+xz, and header validation enforces the
+        # total ratio (expanded bytes / archive file size)
+        # before extraction. A legitimately hyper-compressible
+        # Cold candidate therefore fails named at C4
+        # verification with its source intact; the operator
+        # raises archive_limits in policy to admit it.
+        method = zipfile.ZIP_STORED if stored \
+            else zipfile.ZIP_DEFLATED
+        with zipfile.ZipFile(temp_path, "w", method) as z:
+            for index, entry in enumerate(plan["entries"]):
+                info = zipfile.ZipInfo(entry["archive_member"])
+                info.external_attr = 0o600 << 16
+                info.compress_type = method
+                with z.open(info, "w") as sink:
+                    _copy_source_into(lib, entry, sink)
+                if index == 0:
+                    FP.hit("transition.during_temp_archive_creation")
+            info = zipfile.ZipInfo("manifest.json")
+            info.external_attr = 0o600 << 16
+            info.compress_type = method
+            z.writestr(info, plan["manifest_bytes"])
+    else:
+        try:
+            level = int(lib.policy().get("cold_format", {})
+                        .get("level", 6))
+        except (OSError, ValueError, TypeError):
+            level = 6
+        level = min(9, max(0, level))
+        with tarfile.open(temp_path, "w:xz", preset=level) as t:
+            for index, entry in enumerate(plan["entries"]):
+                info = tarfile.TarInfo(entry["archive_member"])
+                info.size = entry["size"]
+                info.mode = 0o600
+                # tarfile needs a readable stream of exactly
+                # info.size bytes; spool through a temp file so
+                # verification happens as bytes pass.
+                spool = tempfile.SpooledTemporaryFile(
+                    max_size=8 * 1024 * 1024,
+                    dir=os.path.dirname(temp_path))
+                _copy_source_into(lib, entry, spool)
+                spool.seek(0)
+                t.addfile(info, spool)
+                if index == 0:
+                    FP.hit("transition.during_temp_archive_creation")
+            info = tarfile.TarInfo("manifest.json")
+            info.size = len(plan["manifest_bytes"])
+            info.mode = 0o600
+            t.addfile(info, io.BytesIO(plan["manifest_bytes"]))
+    fd = os.open(temp_path, os.O_RDWR)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    fsync_dir(os.path.dirname(temp_path))
+
+
+def _verify_built_archive(lib, plan):
+    """C4 verification: validate every member header (hostile
+    rules) BEFORE extraction, test-extract into a fresh temp
+    directory inside the library home, and compare every
+    restored file's checksum against the frozen source checksum.
+    The probe directory is removed on all outcomes."""
+    manifest, kind, members = _read_manifest(lib, plan["temp_path"])
+    if dump_compact(manifest).encode("utf-8") != \
+            plan["manifest_bytes"]:
+        raise ValueError("built archive manifest differs from "
+                         "the prepared manifest")
+    by_name = {m["name"]: m for m in members}
+    probe_dir = None
+    try:
+        for entry in plan["entries"]:
+            member = by_name.get(entry["archive_member"])
+            if member is None:
+                raise ValueError(
+                    f"built archive missing member "
+                    f"{entry['archive_member']}")
+            if probe_dir is None:
+                probe_dir = _fresh_dir(
+                    lib.home, ".transition-probe-")
+            dest = os.path.join(probe_dir, entry["archive_member"])
+            if not _inside(dest, probe_dir):
+                raise ValueError("test extraction path escapes "
+                                 "the probe directory")
+            with open(dest, "wb") as sink:
+                size, sha = _stream_member(
+                    lib, plan["temp_path"], kind, member, sink)
+            if size != entry["size"] or sha != entry["sha256"]:
+                raise ValueError(
+                    f"{entry['entity_id']}: test extraction "
+                    "checksum differs from frozen expectation")
+    finally:
+        if probe_dir:
+            shutil.rmtree(probe_dir, ignore_errors=True)
+    return len(plan["entries"])
+
+
+def _fresh_dir(parent, prefix):
+    for _attempt in range(20):
+        path = os.path.join(parent, prefix + os.urandom(6).hex())
+        try:
+            os.makedirs(path)
+            return path
+        except FileExistsError:
+            continue
+    raise OSError(f"could not create a fresh directory in {parent}")
+
+
+def _discard_temp(plan):
+    try:
+        if os.path.exists(plan["temp_path"]):
+            os.remove(plan["temp_path"])
+            _fsync_parent(plan["temp_path"])
+    except OSError:
+        pass  # B4 discards orphan temp work deterministically
+
+
+def _append_transition_fail(lib, dry_run_id, items, phase, reason):
+    """Append transition_fail for items [{entity_id, reason}];
+    caller holds the lock. Returns the event."""
+    return lib._append_unlocked(
+        "transition_fail", _transition_envelope(items),
+        {"dry_run_id": dry_run_id, "phase": phase,
+         "reason": reason,
+         "items": [{"entity_id": it["entity_id"], "phase": phase,
+                    "reason": it["reason"]} for it in items]})
+
+
+def _prepare_group(lib, dry_run_id, key, candidates):
+    """C3 prepare under L1: revalidate the group, scan for an
+    unpaired prepare naming any item (leased: that item is
+    skipped, never prepared twice), append transition_prepare,
+    release the lock. Returns (plan_or_None, skipped, events).
+    The plan carries everything C4-C6 need; manifest bytes are a
+    pure function of the frozen expectations (K-6: no probe
+    archive is built under the lock)."""
+    to_tier, from_tier = key
+    skipped, events = [], []
+    with lib.lock():
+        state = lib.replay()
+        if state["incomplete"]:
+            raise CliBlocked(
+                ["catalog incomplete_unsupported_schema at "
+                 f"journal line {state['unsupported_at']}; "
+                 "mutation blocked"], next_action="doctor")
+        groups, part_skipped = _partition_candidates(
+            lib, state, candidates, own_dry_run_id=dry_run_id)
+        skipped.extend(part_skipped)
+        eligible = groups.get(key, [])
+        # Candidates that re-partitioned into a different physical
+        # group since consumption are stale for this plan.
+        for other_key, other in groups.items():
+            if other_key != key:
+                for cand in other:
+                    skipped.append({
+                        "entity_id": cand["entity_id"],
+                        "reason": "physical source tier changed "
+                                  "since consumption"})
+        if skipped:
+            ev = _append_transition_fail(
+                lib, dry_run_id, skipped, "revalidation",
+                "candidate stale or blocked at prepare")
+            events.append(ev["event_id"])
+        if not eligible:
+            return None, skipped, events
+        ext = "zip" if to_tier == "Warm" else "tar.xz"
+        sub = "warm" if to_tier == "Warm" else "cold"
+        final_path = os.path.join(
+            lib.home, sub,
+            f"{dry_run_id}-{from_tier.lower()}-to-"
+            f"{to_tier.lower()}.{ext}")
+        if os.path.exists(final_path):
+            items = [{"entity_id": c["entity_id"],
+                      "reason": "final archive path already "
+                                "exists; refusing to overwrite"}
+                     for c in eligible]
+            ev = _append_transition_fail(
+                lib, dry_run_id, items, "prepare",
+                "final archive path already exists")
+            events.append(ev["event_id"])
+            skipped.extend(items)
+            return None, skipped, events
+        temp_path = final_path + f".tmp.{os.getpid()}." \
+            + os.urandom(4).hex()
+        now = datetime.now(timezone.utc)
+        manifest, manifest_bytes = _manifest_bytes(
+            final_path, to_tier, dry_run_id, eligible, iso(now))
+        import hashlib
+        prepare_items, entries = [], []
+        for cand in eligible:
+            rec = state["records"][cand["entity_id"]]
+            if rec.get("archive_path"):
+                source_path = rec["archive_path"]
+                sha, done = _streaming_hash(source_path,
+                                            _hash_budget(lib))
+                if not done:
+                    items = [{"entity_id": c["entity_id"],
+                              "reason": "source archive checksum "
+                                        "verification "
+                                        "inconclusive"}
+                             for c in eligible]
+                    ev = _append_transition_fail(
+                        lib, dry_run_id, items, "prepare",
+                        "source archive verification inconclusive")
+                    events.append(ev["event_id"])
+                    skipped.extend(items)
+                    return None, skipped, events
+                source_sha = sha
+                # Resolve the source member now (headers only);
+                # content is verified as bytes pass at C4.
+                try:
+                    _src_manifest, src_kind, src_members = \
+                        _read_manifest(lib, source_path)
+                except (ValueError, OSError) as exc:
+                    items = [{"entity_id": c["entity_id"],
+                              "reason": f"source archive refused: "
+                                        f"{exc}"}
+                             for c in eligible]
+                    ev = _append_transition_fail(
+                        lib, dry_run_id, items, "prepare",
+                        "source archive refused")
+                    events.append(ev["event_id"])
+                    skipped.extend(items)
+                    return None, skipped, events
+                member_name = rec.get("archive_member") or \
+                    _member_name(cand["entity_id"])
+                member = next(
+                    (m for m in src_members
+                     if m["name"] == member_name), None)
+                if member is None:
+                    items = [{"entity_id": c["entity_id"],
+                              "reason": "source archive has no "
+                                        f"member {member_name}"}
+                             for c in eligible]
+                    ev = _append_transition_fail(
+                        lib, dry_run_id, items, "prepare",
+                        "source archive member missing")
+                    events.append(ev["event_id"])
+                    skipped.extend(items)
+                    return None, skipped, events
+                source = ("member", source_path, src_kind, member)
+            else:
+                source_path = cand["path"]
+                source_sha = cand["expected_source_sha256"]
+                source = ("file", source_path)
+            prepare_items.append({
+                "entity_id": cand["entity_id"],
+                "source_path": source_path,
+                "source_sha256": source_sha,
+                "archive_member": _member_name(cand["entity_id"])})
+            entries.append({
+                "entity_id": cand["entity_id"],
+                "archive_member": _member_name(cand["entity_id"]),
+                "original_path": cand["path"],
+                "size": cand["expected_size"],
+                "sha256": cand["expected_source_sha256"],
+                "source": source})
+        FP.hit("transition.before_prepare")
+        ev = lib._append_unlocked(
+            "transition_prepare",
+            _transition_envelope(prepare_items),
+            {"dry_run_id": dry_run_id, "items": prepare_items,
+             "temp_archive_path": temp_path,
+             "final_archive_path": final_path,
+             "manifest_sha256":
+                 hashlib.sha256(manifest_bytes).hexdigest(),
+             "tool": manifest["tool"]})
+        events.append(ev["event_id"])
+        FP.hit("transition.after_prepare_durable")
+        plan = {
+            "dry_run_id": dry_run_id, "to_tier": to_tier,
+            "from_tier": from_tier, "candidates": eligible,
+            "prepare_items": prepare_items, "entries": entries,
+            "temp_path": temp_path, "final_path": final_path,
+            "manifest": manifest, "manifest_bytes": manifest_bytes,
+            "prepare_event_id": ev["event_id"],
+            "group_ids": {c["entity_id"] for c in eligible},
+        }
+        return plan, skipped, events
+
+
+def _fail_plan(lib, plan, phase, reason):
+    """Append transition_fail for a prepared group under L1 and
+    discard its temp archive. Returns event IDs appended."""
+    _discard_temp(plan)
+    items = [{"entity_id": c["entity_id"], "reason": reason}
+             for c in plan["candidates"]]
+    with lib.lock():
+        ev = _append_transition_fail(
+            lib, plan["dry_run_id"], items, phase, reason)
+        lib.rebuild_catalog()
+    return [ev["event_id"]]
+
+
+def _publish_commit_remove(lib, plan, doc):
+    """C5+C6 under one L1 hold: revalidate everything, G3 gate,
+    publish, commit, rebuild, verify, remove sources, append
+    source_removed, rebuild. Returns (group_result, events)."""
+    dry_run_id = plan["dry_run_id"]
+    events = []
+    group = {"from_tier": plan["from_tier"],
+             "to_tier": plan["to_tier"],
+             "entities": [c["entity_id"]
+                          for c in plan["candidates"]],
+             "prepare_event_id": plan["prepare_event_id"],
+             "result": "failed"}
+    with lib.lock():
+        state = lib.replay()
+        if state["incomplete"]:
+            group["reason"] = ("catalog "
+                               "incomplete_unsupported_schema; "
+                               "source untouched, temp archive "
+                               "left for recovery")
+            return group, events
+        # Revalidate everything (matrix C5).
+        problems = []
+        if lib.policy_sha256() != doc["policy_sha256"]:
+            problems.append("policy identity changed")
+        current_doc, error = _read_dry_run_doc(lib, dry_run_id)
+        if error or not current_doc.get("consumed"):
+            problems.append("dry-run is no longer the consumed one")
+        journal = _journal_events(lib)
+        covered = set()
+        for ev in journal:
+            pay = ev.get("payload") or {}
+            if pay.get("dry_run_id") != dry_run_id:
+                continue
+            if ev.get("event_type") in ("transition_commit",
+                                        "transition_fail"):
+                for it in pay.get("items", []):
+                    covered.add(it["entity_id"])
+        for cand in plan["candidates"]:
+            eid = cand["entity_id"]
+            if eid in covered:
+                problems.append(
+                    f"{eid}: prepare is no longer the latest word")
+            if state["evaluated"].get(eid) != \
+                    cand["evaluated_event_id"]:
+                problems.append(f"{eid}: governing event changed")
+            rec = state["records"].get(eid)
+            if rec is None:
+                problems.append(f"{eid}: no catalog record")
+                continue
+            blockers = _candidate_blockers(
+                lib, state, rec, plan["to_tier"], plan["group_ids"],
+                own_dry_run_id=dry_run_id)
+            if blockers:
+                problems.append(
+                    f"{eid}: blocked at revalidation "
+                    f"[{', '.join(blockers)}]")
+        prep_by_eid = {it["entity_id"]: it
+                       for it in plan["prepare_items"]}
+        for cand in plan["candidates"]:
+            pit = prep_by_eid[cand["entity_id"]]
+            sha, done = _streaming_hash(pit["source_path"],
+                                        _hash_budget(lib))
+            if not done:
+                problems.append(
+                    f"{cand['entity_id']}: source checksum "
+                    "verification inconclusive")
+            elif sha != pit["source_sha256"]:
+                problems.append(
+                    f"{cand['entity_id']}: source checksum "
+                    "changed since prepare")
+        if os.path.exists(plan["final_path"]):
+            problems.append("final archive path already exists; "
+                            "refusing to overwrite")
+        if problems:
+            reason = "; ".join(problems)
+            _discard_temp(plan)
+            items = [{"entity_id": c["entity_id"], "reason": reason}
+                     for c in plan["candidates"]]
+            ev = _append_transition_fail(
+                lib, dry_run_id, items, "revalidation", reason)
+            events.append(ev["event_id"])
+            lib.rebuild_catalog()
+            group["reason"] = reason
+            return group, events
+        # G3: capability gate immediately before physical
+        # publication.
+        require_capability(TIER_GATE[plan["to_tier"]])
+        os.rename(plan["temp_path"], plan["final_path"])
+        fsync_dir(os.path.dirname(plan["final_path"]))
+        FP.hit("transition.after_publication_before_commit")
+        archive_sha = sha256_file(plan["final_path"])
+        commit_items = [{
+            "entity_id": c["entity_id"],
+            "source_sha256": c["expected_source_sha256"],
+            "original_path": c["path"],
+        } for c in plan["candidates"]]
+        ev = lib._append_unlocked(
+            "transition_commit",
+            _transition_envelope(commit_items),
+            {"dry_run_id": dry_run_id,
+             "from_tier": plan["from_tier"],
+             "to_tier": plan["to_tier"],
+             "archive_path": plan["final_path"],
+             "archive_sha256": archive_sha,
+             "items": commit_items})
+        events.append(ev["event_id"])
+        group["commit_event_id"] = ev["event_id"]
+        group["archive_path"] = plan["final_path"]
+        group["archive_sha256"] = archive_sha
+        FP.hit("transition.after_commit_before_rebuild")
+        state2 = lib.rebuild_catalog()
+        verified = not state2["incomplete"] and all(
+            (state2["records"].get(c["entity_id"]) or {}).get(
+                "archive_path") == plan["final_path"]
+            and (state2["records"].get(c["entity_id"]) or {}).get(
+                "tier") == plan["to_tier"]
+            for c in plan["candidates"])
+        if not verified:
+            # STOP: source is not removed. The commit is durable;
+            # B4 completes the removal once the catalog verifies.
+            group["result"] = "partial"
+            group["reason"] = ("committed transition not visible "
+                               "in rebuilt catalog; source not "
+                               "removed")
+            return group, events
+        FP.hit("transition.after_rebuild_before_source_removal")
+        # C6 source removal, same lock hold. Shared source
+        # archives were refused at partition/prepare/C5; recheck
+        # here so a sharer appearing since cannot be destroyed.
+        state3 = lib.replay()
+        removal_problems = []
+        delete_paths = []
+        for pit in plan["prepare_items"]:
+            src = pit["source_path"]
+            if plan["from_tier"] in ("Warm", "Cold"):
+                sharers = {eid for eid, rec
+                           in state3["records"].items()
+                           if rec.get("archive_path") == src
+                           and not rec.get("deleted")}
+                if sharers - plan["group_ids"]:
+                    removal_problems.append(
+                        f"source archive {src} is shared by "
+                        "entities outside this group")
+                    continue
+            if src not in delete_paths:
+                delete_paths.append(src)
+        removed_paths = []
+        if not removal_problems:
+            for index, src in enumerate(delete_paths):
+                if index >= 1 or len(delete_paths) == 1:
+                    FP.hit("transition.during_multi_source_removal")
+                if not os.path.exists(src):
+                    continue
+                try:
+                    os.remove(src)
+                    _fsync_parent(src)
+                    removed_paths.append(src)
+                except OSError as exc:
+                    removal_problems.append(
+                        f"source removal failed for {src}: {exc}")
+            for src in delete_paths:
+                if os.path.exists(src) and \
+                        src not in removed_paths:
+                    removal_problems.append(
+                        f"source still present after removal: "
+                        f"{src}")
+        if removal_problems:
+            reason = ("archive published and committed; source "
+                      "retained: " + "; ".join(removal_problems))
+            items = [{"entity_id": c["entity_id"], "reason": reason}
+                     for c in plan["candidates"]]
+            ev = _append_transition_fail(
+                lib, dry_run_id, items, "source_removal", reason)
+            events.append(ev["event_id"])
+            lib.rebuild_catalog()
+            group["result"] = "partial"
+            group["reason"] = reason
+            group["removed_paths"] = removed_paths
+            return group, events
+        FP.hit("transition.after_removal_before_source_removed_event")
+        ev = lib._append_unlocked(
+            "transition_source_removed",
+            _transition_envelope(commit_items),
+            {"archive_path": plan["final_path"],
+             "removed_paths": removed_paths,
+             "items": [{"entity_id": c["entity_id"],
+                        "original_path": c["path"]}
+                       for c in plan["candidates"]]})
+        events.append(ev["event_id"])
+        group["source_removed_event_id"] = ev["event_id"]
+        group["removed_paths"] = removed_paths
+        lib.rebuild_catalog()
+        group["result"] = "completed"
+        return group, events
+
+
+def cmd_execute(lib, args):
+    """C2-C6 execute: consume the dry-run atomically, then run
+    each group through prepare (L1), build+verify (lease, no
+    global lock), publish+commit+remove (L1). Confirmation is a
+    precondition, not a capability: the invocation must name
+    the dry-run ID again and name the approver."""
+    dry_run_id = args.dry_run
+    missing = [name for name, value in (
+        ("--confirm-dry-run", args.confirm_dry_run),
+        ("--approved-by", args.approved_by)) if not value]
+    if missing:
+        raise CliBlocked(
+            ["execute requires a new explicit approval naming "
+             "the dry-run ID and the approver; missing: "
+             + ", ".join(missing)],
+            next_action="execute")
+    if args.confirm_dry_run != dry_run_id:
+        raise CliBlocked(
+            ["--confirm-dry-run does not name the dry-run being "
+             "executed; approval of another dry-run is invalid"])
+    doc, error = _read_dry_run_doc(lib, dry_run_id)
+    if error:
+        raise CliBlocked([error], next_action="dry-run create")
+    for action in sorted({c["proposed_action"]
+                          for c in doc["candidates"]}):
+        if action not in TIER_GATE:
+            raise CliBlocked(
+                [f"dry-run action {action!r} has no command "
+                 "surface in this CLI build; frozen/deletion are "
+                 "Release D (pk-000414 D6) and this dry-run was "
+                 "not consumed"])
+        require_capability(TIER_GATE[action])  # G2, pre-lock
+    require_active(lib, "execute")
+    now = datetime.now(timezone.utc)
+    events, skipped = [], []
+    with lib.lock():
+        state = lib.replay()
+        if state["incomplete"]:
+            return envelope(
+                "blocked", "execute",
+                risks=["catalog incomplete_unsupported_schema at "
+                       f"journal line {state['unsupported_at']}; "
+                       "dry-run not consumed"],
+                next_action="doctor",
+                **{"dry_run_id": dry_run_id, "consumed": False,
+                   "groups": []})
+        doc = _consume_dry_run_locked(lib, dry_run_id, now)
+        FP.hit("execute.after_consume_before_prepare")
+        state = lib.replay()
+        groups, skipped = _partition_candidates(
+            lib, state, doc["candidates"],
+            own_dry_run_id=dry_run_id)
+        if skipped:
+            ev = _append_transition_fail(
+                lib, dry_run_id, skipped, "revalidation",
+                "candidate stale or blocked at execution")
+            events.append(ev["event_id"])
+            lib.rebuild_catalog()
+    group_results = []
+    transitioned = []
+    for key in sorted(groups):
+        plan, group_skipped, prepare_events = _prepare_group(
+            lib, dry_run_id, key, groups[key])
+        events.extend(prepare_events)
+        skipped.extend(group_skipped)
+        if plan is None:
+            group_results.append({
+                "from_tier": key[1], "to_tier": key[0],
+                "entities": [c["entity_id"] for c in groups[key]],
+                "result": "failed",
+                "reason": "no candidate survived prepare "
+                          "revalidation"})
+            continue
+        try:
+            _build_archive(lib, plan)
+            FP.hit("transition.after_temp_complete_before_verification")
+            try:
+                _verify_built_archive(lib, plan)
+            except ValueError as exc:
+                if plan["to_tier"] != "Warm" or \
+                        "compression ratio" not in str(exc):
+                    raise
+                _build_archive(lib, plan, stored=True)
+                _verify_built_archive(lib, plan)
+            FP.hit("transition.after_verification_before_publication")
+        except (ValueError, OSError) as exc:
+            reason = f"archive build/verification failed: {exc}"
+            events.extend(_fail_plan(lib, plan, "build", reason))
+            group_results.append({
+                "from_tier": key[1], "to_tier": key[0],
+                "entities": [c["entity_id"]
+                             for c in plan["candidates"]],
+                "prepare_event_id": plan["prepare_event_id"],
+                "result": "failed", "reason": reason})
+            continue
+        group, group_events = _publish_commit_remove(lib, plan, doc)
+        events.extend(group_events)
+        group_results.append(group)
+        if group["result"] in ("completed", "partial") and \
+                group.get("commit_event_id"):
+            transitioned.extend(group["entities"])
+    risks = []
+    for item in skipped:
+        risks.append(f"skipped {item['entity_id']}: "
+                     f"{item['reason']}")
+    for group in group_results:
+        if group["result"] != "completed":
+            risks.append(
+                f"group {group['from_tier']}->{group['to_tier']} "
+                f"{group['result']}: {group.get('reason', '')}")
+    if group_results and all(
+            g["result"] == "completed" for g in group_results) \
+            and not skipped:
+        result = "completed"
+    elif transitioned:
+        result = "partial"
+    else:
+        result = "blocked"
+    return envelope(
+        result, "execute", events=events, entities=transitioned,
+        risks=risks,
+        next_action=("recover transitions"
+                     if any(g["result"] == "partial"
+                            for g in group_results)
+                     else "dry-run create" if result == "blocked"
+                     else None),
+        **{"dry_run_id": dry_run_id, "consumed": True,
+           "approved_by": args.approved_by,
+           "groups": group_results, "skipped": skipped})
+
+
+def cmd_reheat(lib, args):
+    """C7 reheat: restore one archived member to the managed
+    zone. Its own authorization object: confirmation flags name
+    the entity and the approver; no dry-run is involved and no
+    deletion approval ever carries across it. The bundle
+    checksum is verified against the transition commit, every
+    member header is validated before extraction, only the
+    requested member is staged, and the destination is the
+    original path only if inside the zone and unoccupied --
+    occupied means stop and ask, never overwrite, never
+    auto-rename."""
+    missing = [name for name, value in (
+        ("--confirm-entity", args.confirm_entity),
+        ("--approved-by", args.approved_by)) if not value]
+    if missing:
+        raise CliBlocked(
+            ["reheat requires explicit confirmation naming the "
+             "entity and the approver; missing: "
+             + ", ".join(missing)],
+            next_action="reheat")
+    if args.confirm_entity != args.entity_id:
+        raise CliBlocked(
+            ["--confirm-entity does not name the entity being "
+             "reheated"])
+
+    def body(lib, state):
+        rec = state["records"].get(args.entity_id)
+        if rec is None:
+            raise CliBlocked(
+                [f"unknown entity: {args.entity_id}"])
+        archive = rec.get("archive_path")
+        if not archive:
+            raise CliBlocked(
+                [f"{args.entity_id}: not archived (tier "
+                 f"{rec.get('tier')}); nothing to reheat"])
+        if not os.path.isfile(archive):
+            raise CliBlocked(
+                [f"{args.entity_id}: archive missing: {archive}"])
+        commit, _item = _latest_commit_item(lib, args.entity_id)
+        if commit is None or \
+                commit.get("archive_path") != archive:
+            raise CliBlocked(
+                [f"{args.entity_id}: no transition commit "
+                 "records this archive, so the bundle checksum "
+                 "cannot be verified; reheat refused "
+                 "fail-closed"])
+        bundle_sha, done = _streaming_hash(archive,
+                                           _hash_budget(lib))
+        if not done or bundle_sha != commit.get("archive_sha256"):
+            raise CliBlocked(
+                [f"{args.entity_id}: bundle checksum does not "
+                 "verify against the transition commit; reheat "
+                 "refused"])
+        try:
+            manifest, kind, members = _read_manifest(lib, archive)
+        except (ValueError, OSError) as exc:
+            raise CliBlocked(
+                [f"{args.entity_id}: archive refused: {exc}"])
+        entry = next(
+            (e for e in manifest["entries"]
+             if e.get("entity_id") == args.entity_id), None)
+        if entry is None:
+            raise CliBlocked(
+                [f"{args.entity_id}: archive manifest has no "
+                 "entry for this entity"])
+        member = next(
+            (m for m in members
+             if m["name"] == entry.get("archive_member")), None)
+        if member is None:
+            raise CliBlocked(
+                [f"{args.entity_id}: archive member "
+                 f"{entry.get('archive_member')} missing"])
+        if entry.get("sha256") != rec.get("sha256"):
+            raise CliBlocked(
+                [f"{args.entity_id}: manifest checksum differs "
+                 "from the catalog record; reheat refused"])
+        zone = _managed_zone(lib)
+        overridden = args.destination is not None
+        dest = os.path.abspath(args.destination) if overridden \
+            else entry["original_path"]
+        if not _inside(dest, zone):
+            raise CliBlocked(
+                [f"reheat destination {dest} is outside the "
+                 "managed zone; refused"])
+        if not os.path.isdir(os.path.dirname(dest)):
+            raise CliBlocked(
+                [f"reheat destination directory does not exist: "
+                 f"{os.path.dirname(dest)}; supply --destination "
+                 "inside an existing zone directory"],
+                next_action="reheat")
+        risks = []
+        if os.path.exists(dest):
+            # Crash-completion exit: a previous reheat moved the
+            # file and died before its append (matrix C7
+            # reheat.after_move_before_append). Byte-identical
+            # occupation by exactly the manifest bytes completes
+            # the append; anything else is a collision stop.
+            sha, done = _streaming_hash(dest, _hash_budget(lib)) \
+                if os.path.isfile(dest) else (None, False)
+            if not done or sha != entry["sha256"]:
+                raise CliBlocked(
+                    [f"reheat destination occupied: {dest}; "
+                     "stop and ask for a destination -- never "
+                     "overwrite, never auto-rename"],
+                    next_action="reheat")
+            risks.append(
+                "recovered_crashed_reheat: destination already "
+                "holds the exact manifest bytes with no reheat "
+                "event; completing the append only")
+        else:
+            # Orphan staging dirs can only belong to a crashed
+            # reheat: L1 is held, so no live reheat owns one.
+            for name in os.listdir(zone):
+                if name.startswith(".artifact-lorekeeper-staging-"):
+                    stale = os.path.join(zone, name)
+                    if os.path.isdir(stale) \
+                            and not os.path.islink(stale):
+                        shutil.rmtree(stale, ignore_errors=True)
+            staging = _fresh_dir(
+                zone, ".artifact-lorekeeper-staging-")
+            try:
+                staged = os.path.join(staging, "member.bin")
+                with open(staged, "wb") as sink:
+                    size, sha = _stream_member(
+                        lib, archive, kind, member, sink,
+                        fp_during="reheat.during_staging_extract")
+                    sink.flush()
+                    os.fsync(sink.fileno())
+                if size != entry["size"] or \
+                        sha != entry["sha256"]:
+                    raise CliBlocked(
+                        [f"{args.entity_id}: staged member "
+                         "checksum differs from the manifest; "
+                         "reheat refused"])
+                if os.path.exists(dest):
+                    raise CliBlocked(
+                        [f"reheat destination occupied: {dest}; "
+                         "stop and ask for a destination"],
+                        next_action="reheat")
+                try:
+                    os.rename(staged, dest)
+                except OSError as exc:
+                    raise CliBlocked(
+                        [f"reheat move failed ({exc}); staging "
+                         "cleaned, bundle untouched"])
+                _fsync_parent(dest)
+            finally:
+                shutil.rmtree(staging, ignore_errors=True)
+            FP.hit("reheat.after_move_before_append")
+        ev = lib._append_unlocked(
+            "reheat", args.entity_id,
+            {"from_tier": commit.get("to_tier", rec["tier"]),
+             "archive_path": archive,
+             "restored_path": dest, "sha256": entry["sha256"],
+             "destination_overridden": overridden})
+        return {"events": [ev["event_id"]],
+                "entities": [args.entity_id],
+                "risks": risks,
+                "extra": {"entity": {"entity_id": args.entity_id},
+                          "restored_path": dest,
+                          "destination_overridden": overridden,
+                          "approved_by": args.approved_by}}
+
+    return transact(lib, "reheat", body, gate="catalog")
+
+
+# ---------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------
 
 def build_parser():
     p = argparse.ArgumentParser(
         prog=CLI_NAME,
-        description="Artifact Lorekeeper v2 CLI (Release A+B). "
+        description="Artifact Lorekeeper v2 CLI (Release A+B+C). "
                     "Every command prints one JSON envelope.")
     p.add_argument("--home", default=None,
                    help="library home (default: "
@@ -2578,6 +4143,24 @@ def build_parser():
     sp.add_argument("--pattern", action="append", default=None)
     sp.add_argument("--expansion-author", default=None)
 
+    sp = sub.add_parser("dry-run")
+    drsub = sp.add_subparsers(dest="dry_run_command", required=True)
+    sp2 = drsub.add_parser("create")
+    sp2.add_argument("--action", choices=["warm", "cold"],
+                     required=True)
+    sp2.add_argument("entity_ids", nargs="+")
+
+    sp = sub.add_parser("execute")
+    sp.add_argument("--dry-run", required=True)
+    sp.add_argument("--confirm-dry-run", default=None)
+    sp.add_argument("--approved-by", default=None)
+
+    sp = sub.add_parser("reheat")
+    sp.add_argument("entity_id")
+    sp.add_argument("--destination", default=None)
+    sp.add_argument("--confirm-entity", default=None)
+    sp.add_argument("--approved-by", default=None)
+
     sub.add_parser("rebuild")
     sp = sub.add_parser("manifest")
     msub = sp.add_subparsers(dest="manifest_command", required=False)
@@ -2637,6 +4220,12 @@ def dispatch(lib, args):
         return cmd_repair_supersede(lib, args)
     if cmd == "recover":
         return cmd_recover_transitions(lib, args)
+    if cmd == "dry-run":
+        return cmd_dry_run_create(lib, args)
+    if cmd == "execute":
+        return cmd_execute(lib, args)
+    if cmd == "reheat":
+        return cmd_reheat(lib, args)
     if cmd == "search":
         return cmd_search(lib, args)
     if cmd == "rebuild":
