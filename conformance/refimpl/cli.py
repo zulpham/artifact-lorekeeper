@@ -14,17 +14,15 @@ postcondition check, and one structured JSON envelope on stdout:
 {result, operation, events, entities, risks, next_action, ...}.
 Agents never call append and rebuild separately.
 
-Release A scope (pk-000415 rows A1-A20) plus Release B audit and
+Release A scope (pk-000415 rows A1-A23) plus Release B audit and
 repair (rows B1-B5: ``audit``, ``suspect clear``, ``repair
-supersede``, ``recover transitions``, ``project reproject``).
-Deferred rows are NOT implemented and are named as such: A21
-intake survey and A22 intake wave (the amnesty protocol is its
-own workflow), A23 checkpoint write (an optimization; replay
-stays correct without it). Release C lifecycle Warm/Cold (rows
-C1-C7: ``dry-run create``, ``execute``, ``reheat``) is
-implemented below; Release D (frozen/deletion) is refused by
-the capability table below, per D6/D11, and has no command
-surface here. A6 writer migrate arrived
+supersede``, ``recover transitions``, ``project reproject``),
+Release C lifecycle Warm/Cold (rows C1-C7: ``dry-run create``,
+``execute``, ``reheat``), and Release D Frozen/deletion (rows
+D1-D4). The formerly deferred rows A21 intake survey, A22 intake
+wave, and A23 checkpoint write are implemented below; checkpoint
+replay consumption is hardened in ``refimpl.core`` and falls
+closed to full replay on any doubt. A6 writer migrate arrived
 with the stage-2 promotion gate: it is authorized only on a
 clean writer preflight (the shadow), and it authenticates the
 policy ``writer`` field through the ``writer_migration`` event
@@ -61,7 +59,8 @@ import time
 import zipfile
 from datetime import datetime, timedelta, timezone
 
-from .core import (BlockedError, DEFAULT_POLICY, Library, atomic_write,
+from .core import (EVENT_TYPE_SET, SUPPORTED_SCHEMA_VERSIONS, TIERS,
+                   BlockedError, DEFAULT_POLICY, Library, atomic_write,
                    dump_compact, fsync_dir, iso, sha256_bytes,
                    sha256_file)
 from . import failpoints as FP
@@ -72,7 +71,7 @@ from schemas import registry as R
 from schemas import validate as V
 
 CLI_NAME = "artifact-lorekeeper"
-CLI_VERSION = "2.0.0-d1"
+CLI_VERSION = "2.1.0"
 
 # D11 capability table for this release stage (D6): Release A, B
 # (audit/repair), C (warm/cold lifecycle) and D (frozen/deletion)
@@ -514,6 +513,225 @@ def _fs_class(path):
     return fstype, cls
 
 
+def _checkpoint_snapshot_problems(snap):
+    """Why a checkpoint snapshot cannot serve as a replay start,
+    mirroring ``Library._checkpoint_start``'s record checks. An
+    artifact record without a valid ``origin`` is the load-bearing
+    case: origin is recoverable only by full replay, so a snapshot
+    carrying such a record (for example a dangling-supersede record
+    with no create) can never be used."""
+    if not isinstance(snap, dict) \
+            or not isinstance(snap.get("records"), dict):
+        return ["snapshot is not an object with a records object"]
+    problems = []
+    for eid, rec in sorted(snap["records"].items()):
+        if not isinstance(eid, str) or not isinstance(rec, dict):
+            problems.append(f"snapshot record {eid!r} is malformed")
+            continue
+        if rec.get("entity_id") != eid:
+            problems.append(
+                f"snapshot record {eid} carries entity_id "
+                f"{rec.get('entity_id')!r}")
+        if rec.get("kind") not in ("artifact", "project"):
+            problems.append(
+                f"snapshot record {eid} has kind "
+                f"{rec.get('kind')!r}")
+        if rec.get("tier") not in TIERS:
+            problems.append(
+                f"snapshot record {eid} has tier "
+                f"{rec.get('tier')!r}")
+        if rec.get("kind") == "artifact" and rec.get("origin") not in (
+                "born", "swept", "legacy"):
+            problems.append(
+                f"snapshot record {eid} lacks a valid origin "
+                f"({rec.get('origin')!r}); origin is recoverable "
+                "only by full replay")
+        if "_legacy" in rec and not isinstance(rec["_legacy"], bool):
+            problems.append(
+                f"snapshot record {eid} has non-boolean _legacy")
+        for key in ("_evaluated", "_activity_max"):
+            if rec.get(key) is not None \
+                    and not isinstance(rec.get(key), str):
+                problems.append(
+                    f"snapshot record {eid} has non-string {key}")
+    return problems
+
+
+def _parse_journal_lines(lib):
+    """(line_number, raw, obj_or_None, parse_error) per journal
+    line, mirroring core replay's parse."""
+    parsed = []
+    for idx, raw in enumerate(lib._read_journal_lines(), start=1):
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+            if not isinstance(obj, dict):
+                obj, bad = None, True
+            else:
+                bad = False
+        except (ValueError, UnicodeDecodeError):
+            obj, bad = None, True
+        parsed.append((idx, raw, obj, bad))
+    return parsed
+
+
+def _checkpoint_snapshot_rel_key(lib, snap_rel):
+    """Library-relative key for a checkpoint snapshot_path, or
+    None when it does not name a path inside the library home."""
+    if not isinstance(snap_rel, str) or not snap_rel:
+        return None
+    path = snap_rel if os.path.isabs(snap_rel) else os.path.join(
+        lib.home, snap_rel)
+    rel = os.path.relpath(os.path.abspath(path),
+                          os.path.abspath(lib.home))
+    if rel == ".." or rel.startswith(".." + os.sep):
+        return None
+    return os.path.normpath(rel)
+
+
+def _orphan_checkpoint_snapshots(lib, parsed):
+    """backups/checkpoint-*.json files no checkpoint event
+    references (the crash-after-snapshot orphan). Replay never
+    uses them; doctor names them rather than leaving silent
+    debris in backups/."""
+    referenced = set()
+    for _idx, _raw, obj, _bad in parsed:
+        if not obj or obj.get("event_type") != "checkpoint":
+            continue
+        pay = obj.get("payload") or {}
+        if isinstance(pay, dict) and set(pay) == {"sidecar"}:
+            resolved, err = lib._resolve_sidecar(pay)
+            pay = resolved if err is None else {}
+        if isinstance(pay, dict):
+            key = _checkpoint_snapshot_rel_key(
+                lib, pay.get("snapshot_path"))
+            if key:
+                referenced.add(key)
+    backups_dir = os.path.join(lib.home, "backups")
+    orphans = []
+    if os.path.isdir(backups_dir):
+        for name in sorted(os.listdir(backups_dir)):
+            if name.startswith("checkpoint-") \
+                    and name.endswith(".json"):
+                rel = os.path.join("backups", name)
+                if os.path.normpath(rel) not in referenced:
+                    orphans.append(rel)
+    return orphans
+
+
+def _checkpoint_usability_problems(lib, parsed, candidate):
+    """Why replay cannot start from this checkpoint event,
+    mirroring ``Library._checkpoint_start``: schema support,
+    up_to line/event identity, support scan, supersede boundary,
+    snapshot containment/checksum, and snapshot record usability
+    (including origin presence). Empty means usable."""
+    idx, _raw, obj, _bad = candidate
+    problems = []
+    if obj.get("schema_version") not in SUPPORTED_SCHEMA_VERSIONS:
+        problems.append(
+            f"checkpoint schema_version "
+            f"{obj.get('schema_version')!r} is unsupported")
+    unsupported_at = None
+    for p_idx, _p_raw, p_obj, p_bad in parsed:
+        if p_bad or p_obj is None:
+            continue
+        if p_obj.get("schema_version") \
+                not in SUPPORTED_SCHEMA_VERSIONS \
+                or p_obj.get("event_type") not in EVENT_TYPE_SET:
+            unsupported_at = p_idx
+            break
+    if unsupported_at is not None and unsupported_at <= idx:
+        problems.append(
+            f"unsupported journal line {unsupported_at} is at or "
+            "before the checkpoint; replay stops before it")
+    if obj.get("entity_id") != "sys_journal":
+        problems.append(
+            f"checkpoint entity_id {obj.get('entity_id')!r} is "
+            "not sys_journal")
+    pay = obj.get("payload")
+    if not isinstance(pay, dict) or set(pay) == {"sidecar"}:
+        problems.append(
+            "checkpoint payload is not a direct checkpoint object")
+        return problems
+    errors = V.validate_event(obj)
+    if errors:
+        problems.append(
+            "checkpoint event is schema-invalid: "
+            + "; ".join(str(e) for e in errors))
+    up_to = pay.get("up_to_line_number")
+    if not isinstance(up_to, int) or isinstance(up_to, bool) \
+            or up_to < 1 or up_to >= idx or up_to > len(parsed):
+        problems.append(
+            f"up_to_line_number {up_to!r} does not name a journal "
+            f"line before the checkpoint at line {idx}")
+    else:
+        line_obj = parsed[up_to - 1][2]
+        if line_obj is None:
+            problems.append(
+                f"up_to_line_number {up_to} is a malformed journal "
+                "line, so up_to_event_id "
+                f"{pay.get('up_to_event_id')!r} cannot match it")
+        elif line_obj.get("event_id") != pay.get("up_to_event_id"):
+            problems.append(
+                f"up_to_event_id {pay.get('up_to_event_id')!r} "
+                f"does not match journal line {up_to} event "
+                f"{line_obj.get('event_id')!r}")
+        for p_idx, _p_raw, p_obj, _p_bad in parsed:
+            if p_idx > up_to:
+                break
+            if p_obj is None:
+                continue
+            if p_obj.get("schema_version") \
+                    not in SUPPORTED_SCHEMA_VERSIONS:
+                problems.append(
+                    f"covered journal line {p_idx} has unsupported "
+                    "schema_version")
+                break
+            if p_obj.get("event_type") not in EVENT_TYPE_SET:
+                problems.append(
+                    f"covered journal line {p_idx} has unknown "
+                    f"event_type {p_obj.get('event_type')!r}")
+                break
+        line_of = {p[2]["event_id"]: p[0] for p in parsed
+                   if p[2] and "event_id" in p[2]}
+        for p_idx, _p_raw, p_obj, _p_bad in parsed:
+            if p_obj is None:
+                continue
+            if unsupported_at is not None and p_idx >= unsupported_at:
+                break
+            if p_obj.get("event_type") != "supersede":
+                continue
+            spay = p_obj.get("payload") or {}
+            if not isinstance(spay, dict):
+                continue
+            target_line = line_of.get(
+                spay.get("supersedes_event_id"))
+            if target_line is not None \
+                    and (p_idx <= up_to) != (target_line <= up_to):
+                problems.append(
+                    f"supersede at journal line {p_idx} crosses "
+                    "the checkpoint boundary")
+                break
+    snap_rel = pay.get("snapshot_path") or ""
+    snap_path = os.path.join(lib.home, snap_rel) \
+        if isinstance(snap_rel, str) else lib.home
+    if not isinstance(snap_rel, str) or os.path.isabs(snap_rel) \
+            or not _inside(snap_path, lib.home):
+        problems.append("snapshot path escapes the library home")
+    elif os.path.islink(snap_path) or not os.path.isfile(snap_path):
+        problems.append("snapshot file missing")
+    elif sha256_file(snap_path) != pay.get("catalog_sha256"):
+        problems.append("snapshot checksum mismatch")
+    else:
+        try:
+            with open(snap_path, "rb") as fh:
+                snap = json.loads(fh.read().decode("utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError) as exc:
+            problems.append(f"snapshot is unparseable: {exc}")
+        else:
+            problems.extend(_checkpoint_snapshot_problems(snap))
+    return problems
+
+
 def cmd_doctor(lib, args):
     if not os.path.isdir(lib.home):
         raise CliBlocked(
@@ -767,7 +985,8 @@ def cmd_doctor(lib, args):
                            "backup complete"],
           recovery="backup complete" if debt else None)
 
-    pending_del = _pending_deletions(lib, _journal_events(lib),
+    journal_events = _journal_events(lib)
+    pending_del = _pending_deletions(lib, journal_events,
                                      state)
     pending_detail = []
     for entry in pending_del:
@@ -789,6 +1008,73 @@ def cmd_doctor(lib, args):
                     for p in pending_del],
           recovery="recover transitions" if pending_del
           else None)
+
+    outstanding_backlog = sweep_mod._outstanding_backlogs(
+        sweep_mod._effective_events(lib))
+    check("intake_backlog",
+          "violation" if outstanding_backlog else "ok",
+          "no outstanding intake backlog"
+          if not outstanding_backlog else
+          "outstanding intake backlog (files are intake's, "
+          "deferred from the sweep): "
+          + ", ".join(
+              f"{root}: {pay['unprocessed_count']} recorded "
+              f"unprocessed ({pay.get('reason')})"
+              for root, pay in sorted(outstanding_backlog.items())),
+          classification="RECOVERABLE_AUTOMATICALLY"
+          if outstanding_backlog else None,
+          safe_operations=["status", "doctor", "intake survey",
+                           "intake wave"],
+          recovery="intake wave" if outstanding_backlog else None)
+
+    parsed_journal = _parse_journal_lines(lib)
+    checkpoint_candidates = [
+        entry for entry in parsed_journal
+        if entry[2] and entry[2].get("event_type") == "checkpoint"]
+    orphan_snapshots = _orphan_checkpoint_snapshots(
+        lib, parsed_journal)
+    cp_problems = []
+    cp_detail = "no checkpoint recorded; replay reads the full journal"
+    if checkpoint_candidates:
+        last_cp = checkpoint_candidates[-1]
+        cp_pay = last_cp[2].get("payload") or {}
+        if isinstance(cp_pay, dict) and set(cp_pay) == {"sidecar"}:
+            resolved, err = lib._resolve_sidecar(cp_pay)
+            cp_pay = resolved if err is None else {}
+        cp_problems = _checkpoint_usability_problems(
+            lib, parsed_journal, last_cp)
+        if not cp_problems and not state["checkpoint_used"]:
+            # Belt and braces: doctor must never call a checkpoint
+            # usable when replay itself did not start from it.
+            cp_problems.append(
+                "replay does not start from the latest checkpoint")
+        cp_detail = (
+            f"latest checkpoint covers journal through line "
+            f"{cp_pay.get('up_to_line_number') if isinstance(cp_pay, dict) else None}; "
+            + ("snapshot present, checksum-verified and usable "
+               "(replay may start from it; any doubt falls "
+               "closed to full replay)"
+               if not cp_problems else
+               "checkpoint unusable: "
+               + "; ".join(cp_problems)
+               + "; replay falls closed to the full journal"))
+    if orphan_snapshots:
+        cp_problems = cp_problems + [
+            "orphan checkpoint snapshot(s) unreferenced by any "
+            "checkpoint event: " + ", ".join(orphan_snapshots)]
+        cp_detail += (
+            "; orphan checkpoint snapshot(s) unreferenced by any "
+            "checkpoint event: " + ", ".join(orphan_snapshots)
+            + " (replay never uses them; remove only after "
+              "verifying they are crash debris)")
+    check("checkpoint",
+          "violation" if cp_problems else "ok",
+          cp_detail,
+          classification="RECOVERABLE_AUTOMATICALLY"
+          if cp_problems else None,
+          safe_operations=["status", "doctor", "rebuild"],
+          recovery="checkpoint write" if checkpoint_candidates
+          and cp_problems else None)
 
     violations = [c["invariant"] for c in checks
                   if c["status"] == "violation"]
@@ -5519,6 +5805,661 @@ def cmd_reheat(lib, args):
 # Entry point
 # ---------------------------------------------------------------------
 
+# ---------------------------------------------------------------------
+# A21 intake survey / A22 intake wave / A23 checkpoint write
+# (deferred Release A rows, implemented after Release D)
+# ---------------------------------------------------------------------
+
+def _policy_int_map(policy, field, required):
+    value = policy.get(field)
+    if not isinstance(value, dict):
+        raise CliBlocked([f"policy {field} is missing or not an "
+                          "object; refusing to guess intake limits"])
+    out = {}
+    for key in required:
+        item = value.get(key)
+        if not isinstance(item, int) or isinstance(item, bool) \
+                or item < 0:
+            raise CliBlocked([f"policy {field}.{key} is missing or "
+                              "not a non-negative integer; refusing "
+                              "to guess intake limits"])
+        out[key] = item
+    return out
+
+
+def _registered_project_roots(state):
+    roots = {}
+    for eid, rec in state["records"].items():
+        if rec.get("kind") == "project" and not rec.get("deleted") \
+                and rec.get("path_or_root"):
+            roots[os.path.realpath(rec["path_or_root"])] = eid
+    return roots
+
+
+def _scan_intake_tree(root, policy, registered_roots,
+                      apply_file_limits, exclude_project_like):
+    """Bounded read-only walk of one intake/survey root.
+
+    Returns {files[{path,size,mtime}], trees_not_entered[{path,
+    reason}], project_like_trees[{path,evidence,registered}],
+    partial, limit_hit}. Honours scan_exclusions, staging
+    exclusion, scan_limits.max_depth and max_seconds; survey also
+    honours max_files/max_bytes (apply_file_limits), wave
+    enumeration does not -- its cap is max_per_wave and the
+    remainder count must be honest. Symlinks are never followed.
+    Project-like trees (a .git entry or a lorekeeper shard) are
+    named, never registered; wave excludes their files from the
+    intake population, survey counts them."""
+    limits = _policy_int_map(
+        policy, "scan_limits",
+        ("max_depth", "max_files", "max_bytes", "max_seconds"))
+    exclusions = set(policy.get("scan_exclusions") or [])
+    root_real = os.path.realpath(root)
+    files, not_entered, project_like = [], [], []
+    state = {"bytes": 0, "partial": False, "limit_hit": None,
+             "started": time.monotonic()}
+
+    def note(path, reason):
+        not_entered.append({"path": path, "reason": reason})
+
+    def project_evidence(dirpath):
+        if os.path.lexists(os.path.join(dirpath, ".git")):
+            return "git"
+        if os.path.isdir(os.path.join(
+                dirpath, ".artifact-lorekeeper")):
+            return "lorekeeper_shard"
+        return None
+
+    def walk(dirpath, depth):
+        if state["limit_hit"]:
+            return
+        if time.monotonic() - state["started"] \
+                > limits["max_seconds"]:
+            state["partial"] = True
+            state["limit_hit"] = "max_seconds"
+            note(dirpath, "scan_limit_max_seconds")
+            return
+        evidence = project_evidence(dirpath)
+        is_root = os.path.realpath(dirpath) == root_real
+        if evidence or os.path.realpath(dirpath) in registered_roots:
+            project_like.append({
+                "path": dirpath,
+                "evidence": evidence or "registered_project",
+                "registered": os.path.realpath(dirpath)
+                in registered_roots})
+            if exclude_project_like and not is_root:
+                note(dirpath, "project_like_tree_not_intake")
+                return
+        try:
+            with os.scandir(dirpath) as it:
+                entries = sorted(it, key=lambda e: e.name)
+        except OSError:
+            state["partial"] = True
+            note(dirpath, "unreadable")
+            return
+        for entry in entries:
+            if state["limit_hit"]:
+                return
+            path = os.path.join(dirpath, entry.name)
+            if entry.name in exclusions:
+                note(path, "scan_exclusion")
+                continue
+            if entry.name.startswith(sweep_mod.STAGING_PREFIX):
+                note(path, "staging_excluded")
+                continue
+            try:
+                is_link = entry.is_symlink()
+                is_dir = entry.is_dir(follow_symlinks=False)
+                is_file = entry.is_file(follow_symlinks=False)
+            except OSError:
+                state["partial"] = True
+                note(path, "stat_error")
+                continue
+            if is_link:
+                note(path, "symlink_not_followed")
+                continue
+            if is_dir:
+                if depth + 1 > limits["max_depth"]:
+                    state["partial"] = True
+                    note(path, "depth_limit")
+                    continue
+                walk(path, depth + 1)
+                continue
+            if not is_file:
+                state["partial"] = True
+                note(path, "not_regular_file")
+                continue
+            if depth > limits["max_depth"]:
+                state["partial"] = True
+                note(path, "depth_limit")
+                continue
+            try:
+                st = entry.stat(follow_symlinks=False)
+            except OSError:
+                state["partial"] = True
+                note(path, "stat_error")
+                continue
+            if apply_file_limits:
+                if len(files) >= limits["max_files"]:
+                    state["partial"] = True
+                    state["limit_hit"] = "max_files"
+                    note(path, "scan_limit_max_files")
+                    return
+                if state["bytes"] + st.st_size > limits["max_bytes"]:
+                    state["partial"] = True
+                    state["limit_hit"] = "max_bytes"
+                    note(path, "scan_limit_max_bytes")
+                    return
+            state["bytes"] += st.st_size
+            files.append({"path": path, "size": st.st_size,
+                          "mtime": st.st_mtime})
+
+    walk(root_real, 0)
+    return {"files": files, "trees_not_entered": not_entered,
+            "project_like_trees": project_like,
+            "partial": state["partial"],
+            "limit_hit": state["limit_hit"]}
+
+
+def _intake_roots(lib, state, explicit):
+    zone = _managed_zone(lib)
+    registered = _registered_project_roots(state)
+    if explicit:
+        roots = explicit
+    else:
+        if not zone:
+            raise CliBlocked(["policy managed_zone is not set"],
+                             next_action="policy approve")
+        roots = [zone] + sorted(registered)
+    home_real = os.path.realpath(lib.home)
+    candidates = []
+    for root in roots:
+        real = os.path.realpath(root)
+        if not os.path.isdir(real):
+            raise CliBlocked([f"intake root is not a directory: "
+                              f"{root}"])
+        if real == home_real or _inside(real, home_real) \
+                or _inside(home_real, real):
+            raise CliBlocked(
+                [f"intake root overlaps the library home: {root}; "
+                 "the library home is never surveyed or intaken"])
+        candidates.append(real)
+    # Order-independent containment dedupe: keep each ancestor root
+    # and drop roots nested under ANY other candidate, whether the
+    # descendant was listed before or after its ancestor. Keeping a
+    # child-first root as well would count its files twice.
+    out = []
+    for real in candidates:
+        if real in out:
+            continue
+        if any(other != real and _inside(real, other)
+               for other in candidates):
+            continue
+        out.append(real)
+    return out, registered
+
+
+def cmd_intake_survey(lib, args):
+    """A21 intake survey: read-only cold-start survey.
+
+    No lock, no journal append, no access events, no zone
+    touching; the only write is the survey report in reports/,
+    atomically. ACTIVE policy is a spec precondition. On an
+    incomplete_unsupported_schema journal the survey refuses
+    (fail-closed): cataloged/uncataloged derivation and the
+    registered-project set cannot be trusted, and intake itself
+    is blocked until a supporting runtime takes over."""
+    require_initialized(lib, "intake survey")
+    act = require_active(lib, "intake survey")
+    policy = act["policy"]
+    state = lib.replay()
+    if state["incomplete"]:
+        return envelope(
+            "blocked", "intake survey",
+            risks=["catalog incomplete_unsupported_schema at "
+                   f"journal line {state['unsupported_at']}; "
+                   "survey refused rather than deriving counts "
+                   "from an untrusted catalog"],
+            next_action="doctor")
+    roots, registered = _intake_roots(lib, state, args.roots)
+    events = sweep_mod._effective_events(lib)
+    cataloged_paths = sweep_mod._create_paths(lib, events)
+    for rec in state["records"].values():
+        if rec.get("kind") == "artifact" and rec.get("path_or_root"):
+            cataloged_paths.add(rec["path_or_root"])
+    now = datetime.now(timezone.utc)
+    hot = policy.get("hot_days", 30)
+    warm = policy.get("warm_days", 90)
+    cold = policy.get("cold_days", 365)
+    if not all(isinstance(v, int) and not isinstance(v, bool)
+               and v >= 0 for v in (hot, warm, cold)):
+        raise CliBlocked(["policy hot_days/warm_days/cold_days "
+                          "are not non-negative integers; refusing "
+                          "to guess age bands"])
+    counts = {"total_files": 0, "total_bytes": 0,
+              "cataloged_files": 0, "uncataloged_files": 0,
+              "per_folder": {}, "per_type": {},
+              "per_age_band": {"hot": 0, "warm": 0, "cold": 0,
+                               "frozen": 0},
+              "future_mtime_files": 0}
+    trees_not_entered, project_like = [], []
+    partial, limit_hit = False, None
+    for root in roots:
+        scan = _scan_intake_tree(root, policy, registered,
+                                 apply_file_limits=True,
+                                 exclude_project_like=False)
+        trees_not_entered.extend(scan["trees_not_entered"])
+        project_like.extend(scan["project_like_trees"])
+        partial = partial or scan["partial"]
+        limit_hit = limit_hit or scan["limit_hit"]
+        for item in scan["files"]:
+            path, size = item["path"], item["size"]
+            counts["total_files"] += 1
+            counts["total_bytes"] += size
+            if path in cataloged_paths:
+                counts["cataloged_files"] += 1
+            else:
+                counts["uncataloged_files"] += 1
+            folder = os.path.dirname(path)
+            slot = counts["per_folder"].setdefault(
+                folder, {"files": 0, "bytes": 0})
+            slot["files"] += 1
+            slot["bytes"] += size
+            ext = os.path.splitext(path)[1].lower() or "(none)"
+            slot = counts["per_type"].setdefault(
+                ext, {"files": 0, "bytes": 0})
+            slot["files"] += 1
+            slot["bytes"] += size
+            age_days = (now.timestamp() - item["mtime"]) / 86400.0
+            if age_days < 0:
+                counts["future_mtime_files"] += 1
+                band = "hot"
+            elif age_days < hot:
+                band = "hot"
+            elif age_days < warm:
+                band = "warm"
+            elif age_days < cold:
+                band = "cold"
+            else:
+                band = "frozen"
+            counts["per_age_band"][band] += 1
+    reports_dir = os.path.join(lib.home, "reports")
+    os.makedirs(reports_dir, exist_ok=True)
+    stamp = now.strftime("%Y%m%dT%H%M%SZ")
+    report_path = os.path.join(
+        reports_dir,
+        f"intake-survey-{stamp}-{os.urandom(3).hex()}.json")
+    report = {
+        "generated_utc": iso(now),
+        "roots": roots,
+        "counts": counts,
+        "age_band_thresholds_days": {"hot": hot, "warm": warm,
+                                     "cold": cold},
+        "trees_not_entered": trees_not_entered,
+        "project_like_trees": project_like,
+        "partial": partial,
+        "limit_hit": limit_hit,
+        "note": "maintenance survey: no access events, no "
+                "activity refresh, no journal append; "
+                "project-like trees are named, never registered "
+                "by intake",
+    }
+    atomic_write(report_path,
+                 (json.dumps(report, indent=1, sort_keys=True)
+                  + "\n").encode("utf-8"))
+    risks = []
+    if partial:
+        risks.append(
+            "survey coverage is partial"
+            + (f" (limit {limit_hit})" if limit_hit else "")
+            + "; trees_not_entered names what was not counted")
+    unregistered = [p["path"] for p in project_like
+                    if not p["registered"]]
+    if unregistered:
+        risks.append("project-like trees not registered (intake "
+                     "never registers silently): "
+                     + ", ".join(unregistered))
+    return envelope(
+        "partial" if partial else "read-only", "intake survey",
+        risks=risks,
+        next_action="intake wave" if counts["uncataloged_files"]
+        else None,
+        **{"counts": counts,
+               "trees_not_entered": trees_not_entered,
+               "project_like_trees": project_like,
+               "roots": roots,
+               "partial": partial,
+               "limit_hit": limit_hit,
+               "report_path": report_path})
+
+
+def _sanitize_summary(name):
+    cleaned = "".join(ch if ch.isprintable() else " "
+                      for ch in name).strip()
+    return (cleaned or "unnamed")[:200]
+
+
+def cmd_intake_wave(lib, args):
+    """A22 intake wave: catalog one wave of legacy entries.
+
+    Population: uncataloged regular files under the root (the
+    managed zone by default; an explicit root must lie inside
+    it -- project roots are registered, never intaken as loose
+    artifacts). Wave floor per policy: at least all files
+    modified within min_recent_days or the min_recent_count most
+    recent, whichever is larger, capped at max_per_wave. Legacy
+    creates carry no hash and filename-inferred summaries;
+    content is never read. The remainder is journaled as exactly
+    one intake_backlog; a wave that drains the population on a
+    COMPLETE enumeration journals count 0, returning the root (and
+    any descendant roots its enumeration covered) to the sweep. A
+    partial enumeration never journals a clearing count 0: the
+    uncounted population may still hold files, so the backlog
+    stays outstanding until a complete enumeration proves the
+    population drained. No restructuring, no project
+    registration."""
+    require_initialized(lib, "intake wave")
+    require_capability("catalog")
+
+    def body(lib, state):
+        policy = lib.policy()
+        wave_cfg = _policy_int_map(
+            policy, "wave",
+            ("min_recent_days", "min_recent_count", "max_per_wave"))
+        if wave_cfg["max_per_wave"] < 1:
+            raise CliBlocked(["policy wave.max_per_wave must be "
+                              "at least 1"])
+        zone = _managed_zone(lib)
+        if not zone or not os.path.isdir(zone):
+            raise CliBlocked(["managed zone is not a directory: "
+                              f"{zone}"])
+        root = os.path.realpath(args.root) if args.root \
+            else os.path.realpath(zone)
+        zone_real = os.path.realpath(zone)
+        if root != zone_real and not _inside(root, zone_real):
+            raise CliBlocked(
+                [f"intake wave root {root} is outside the managed "
+                 "zone; project roots are registered (project "
+                 "register), never intaken as loose artifacts"])
+        if not os.path.isdir(root):
+            raise CliBlocked([f"intake wave root is not a "
+                              f"directory: {root}"])
+        registered = _registered_project_roots(state)
+        scan = _scan_intake_tree(root, policy, registered,
+                                 apply_file_limits=False,
+                                 exclude_project_like=True)
+        root_project_like = [p for p in scan["project_like_trees"]
+                             if os.path.realpath(p["path"]) == root]
+        if root_project_like:
+            raise CliBlocked(
+                [f"intake wave root {root} is itself a "
+                 "project-like tree ("
+                 + root_project_like[0]["evidence"]
+                 + "); register it as a project instead of "
+                   "intaking its files as loose artifacts"],
+                next_action="project register")
+        events = sweep_mod._effective_events(lib)
+        cataloged_paths = sweep_mod._create_paths(lib, events)
+        for rec in state["records"].values():
+            if rec.get("kind") == "artifact" \
+                    and rec.get("path_or_root"):
+                cataloged_paths.add(rec["path_or_root"])
+        population = [f for f in scan["files"]
+                      if f["path"] not in cataloged_paths]
+        population.sort(key=lambda f: (-f["mtime"], f["path"]))
+        now_ts = time.time()
+        recent = sum(
+            1 for f in population
+            if now_ts - f["mtime"]
+            <= wave_cfg["min_recent_days"] * 86400)
+        floor = max(recent,
+                    min(wave_cfg["min_recent_count"],
+                        len(population)))
+        take = min(floor, wave_cfg["max_per_wave"],
+                   len(population))
+        prior_backlogs = [
+            ev for ev in events
+            if ev.get("event_type") == "intake_backlog"
+            and isinstance(ev.get("payload"), dict)
+            and os.path.realpath(ev["payload"].get("root") or "")
+            == root]
+        outstanding_map = sweep_mod._outstanding_backlogs(events)
+        exact_outstanding = outstanding_map.get(root)
+        descendant_outstanding = {
+            r: pay for r, pay in outstanding_map.items()
+            if r != root and sweep_mod._under(r, root)}
+        wave_number = len(prior_backlogs) + 1
+        appended, entities, vanished = [], [], 0
+        for item in population[:take]:
+            path = item["path"]
+            try:
+                size = os.path.getsize(path)
+            except OSError:
+                vanished += 1
+                continue
+            entity_id = new_entity_id("art")
+            ev = lib._append_unlocked(
+                "create", entity_id,
+                {"path": path, "size": size, "sha256": None,
+                 "hash_status": "legacy_unverified",
+                 "summary": _sanitize_summary(
+                     os.path.basename(path)),
+                 "summary_evidence": "filename_inferred",
+                 "refs": [], "legacy": True, "origin": "legacy"},
+                evidence="inferred")
+            appended.append(ev["event_id"])
+            entities.append(entity_id)
+        cataloged = len(entities)
+        remainder = len(population) - cataloged - vanished
+        # Journal exactly one intake_backlog whenever the wave
+        # leaves work outstanding or clears a prior backlog:
+        # - remainder > 0: the measured remainder (a lower bound
+        #   when enumeration was partial);
+        # - remainder == 0 but enumeration partial: NEVER a
+        #   clearing count 0. The enumerated population drained,
+        #   but trees not entered may still hold uncataloged
+        #   files, so the backlog stays outstanding. The recorded
+        #   count carries the prior exact-root backlog forward, or
+        #   1 as an outstanding-coverage marker when there was no
+        #   prior backlog; the reason says it is not a measured
+        #   exact file count.
+        # - remainder == 0 on a complete enumeration: count 0,
+        #   clearing this root and, by the derivation rule, every
+        #   descendant backlog this enumeration covered.
+        journaled_count = None
+        if remainder > 0:
+            journaled_count = remainder
+        elif scan["partial"]:
+            journaled_count = max(
+                1,
+                exact_outstanding["unprocessed_count"]
+                if exact_outstanding else 0)
+        elif exact_outstanding or descendant_outstanding:
+            journaled_count = 0
+        backlog_event = None
+        if journaled_count is not None:
+            if remainder > 0:
+                reason = (
+                    f"wave {wave_number} cataloged {cataloged} of "
+                    f"{len(population)} uncataloged files; "
+                    f"{remainder} remain for later waves")
+                if scan["partial"]:
+                    reason += ("; enumeration was partial, "
+                               "remainder is a lower bound")
+            elif scan["partial"]:
+                reason = (
+                    f"wave {wave_number} cataloged all "
+                    f"{len(population)} enumerated uncataloged "
+                    "files, but enumeration was partial; the "
+                    "uncounted population may still hold files, "
+                    "so the backlog is NOT cleared and stays "
+                    "outstanding until a complete enumeration "
+                    "proves the population drained; recorded "
+                    f"count {journaled_count} is "
+                    + ("the prior backlog carried forward, not a "
+                       "newly measured exact count"
+                       if exact_outstanding else
+                       "an outstanding-coverage marker, not a "
+                       "measured exact file count"))
+            else:
+                reason = (
+                    f"wave {wave_number} drained the intake "
+                    "population on a complete enumeration; "
+                    "backlog cleared, root returns to the sweep")
+                if descendant_outstanding:
+                    reason += (
+                        "; descendant backlog root(s) covered by "
+                        "this enumeration are cleared too: "
+                        + ", ".join(sorted(descendant_outstanding)))
+            ev = lib._append_unlocked(
+                "intake_backlog", "sys_journal",
+                {"root": root,
+                 "unprocessed_count": journaled_count,
+                 "reason": reason},
+                evidence="read")
+            appended.append(ev["event_id"])
+            backlog_event = ev["event_id"]
+        backlog_count = journaled_count or 0
+        # Crash boundary: wave appends durable, rebuild not yet
+        # run. The next wave continues from journal state --
+        # created paths are excluded, the backlog count shrinks.
+        FP.hit("intake.between_waves")
+        risks = []
+        if remainder > 0:
+            risks.append(
+                f"{remainder} uncataloged files remain under "
+                f"{root}; journaled as one intake_backlog and "
+                "deferred from the sweep to intake")
+        if scan["partial"]:
+            risks.append(
+                "intake enumeration was partial"
+                + (f" (limit {scan['limit_hit']})"
+                   if scan["limit_hit"] else "")
+                + ("; remainder is a lower bound, trees_not_"
+                   "entered names the rest"
+                   if remainder > 0 else
+                   "; enumerated population drained but the "
+                   "backlog was NOT cleared -- it stays "
+                   "outstanding until a complete enumeration "
+                   "proves the population drained"))
+        unregistered = [p["path"]
+                        for p in scan["project_like_trees"]
+                        if not p["registered"]]
+        if unregistered:
+            risks.append(
+                "project-like trees excluded from intake and "
+                "not registered silently: "
+                + ", ".join(unregistered))
+        if vanished:
+            risks.append(f"{vanished} population files vanished "
+                         "before cataloging and were skipped")
+        return {
+            "events": appended,
+            "entities": entities,
+            "risks": risks,
+            "next_action": "intake wave" if backlog_count > 0
+            else None,
+            "result": "partial" if (backlog_count > 0
+                                    or scan["partial"])
+            else "completed",
+            "extra": {
+                "cataloged_count": cataloged,
+                "backlog_count": backlog_count,
+                "wave": wave_number,
+                "root": root,
+                "population_count": len(population),
+                "floor": floor,
+                "backlog_event_id": backlog_event,
+                "trees_not_entered": scan["trees_not_entered"],
+                "project_like_trees":
+                    scan["project_like_trees"],
+                "partial": scan["partial"],
+                "limit_hit": scan["limit_hit"],
+            }}
+
+    return transact(lib, "intake wave", body, gate="catalog")
+
+
+def cmd_checkpoint_write(lib, args):
+    """A23 checkpoint write: snapshot + checkpoint event.
+
+    The snapshot (backups/, atomic) carries the replay records
+    exactly as core.write_checkpoint has always written them,
+    including origin, _legacy, evaluated and activity bookkeeping;
+    the checkpoint event names it with its sha256 and the journal
+    position it covers. Replay consumption is core's hardened
+    _checkpoint_start: any doubt falls closed to full replay.
+    The write refuses, publishing neither snapshot nor event,
+    when the checkpoint it would record could not be used: a
+    malformed final journal line (up_to_line_number would point
+    at it and up_to_event_id could not match it) or a snapshot
+    record replay would reject (an artifact without a valid
+    origin, as a dangling supersede derives). Publishing an
+    unusable checkpoint risk-free would pretend coverage."""
+    require_initialized(lib, "checkpoint write")
+    require_capability("catalog")
+
+    def body(lib, state):
+        snap = {"records": {}}
+        for eid, rec in state["records"].items():
+            keep = {k: v for k, v in rec.items()
+                    if not k.startswith("_")}
+            keep["_legacy"] = bool(rec.get("_legacy"))
+            keep["_evaluated"] = state["evaluated"].get(eid)
+            keep["_activity_max"] = state["activity"].get(eid)
+            snap["records"][eid] = keep
+        lines = lib._read_journal_lines()
+        up_to_line = len(lines)
+        up_to_event = lib._last_event_id()
+        if up_to_line < 1 or not up_to_event:
+            raise CliBlocked(["journal is empty; nothing to "
+                              "checkpoint"])
+        problems = []
+        _idx, _raw, last_obj, last_bad = \
+            _parse_journal_lines(lib)[-1]
+        if last_bad or last_obj is None:
+            problems.append(
+                f"final journal line {up_to_line} is malformed; "
+                "up_to_line_number would point at it and "
+                f"up_to_event_id {up_to_event!r} cannot match it")
+        elif last_obj.get("event_id") != up_to_event:
+            problems.append(
+                f"final journal line {up_to_line} event "
+                f"{last_obj.get('event_id')!r} does not match "
+                f"up_to_event_id {up_to_event!r}")
+        problems.extend(_checkpoint_snapshot_problems(snap))
+        if problems:
+            raise CliBlocked(
+                ["checkpoint write refused: the checkpoint "
+                 "would be unusable by replay; no snapshot or "
+                 "checkpoint event was published"]
+                + problems,
+                next_action="doctor")
+        backups_dir = os.path.join(lib.home, "backups")
+        os.makedirs(backups_dir, exist_ok=True)
+        rel = (f"backups/checkpoint-{up_to_line + 1}-"
+               f"{os.urandom(4).hex()}.json")
+        data = dump_compact(snap).encode("utf-8")
+        atomic_write(os.path.join(lib.home, rel), data)
+        # Crash boundary: orphan snapshot, no checkpoint event;
+        # replay never references it.
+        FP.hit("checkpoint.after_snapshot_before_append")
+        ev = lib._append_unlocked(
+            "checkpoint", "sys_journal",
+            {"snapshot_path": rel,
+             "catalog_sha256": sha256_bytes(data),
+             "up_to_event_id": up_to_event,
+             "up_to_line_number": up_to_line},
+            evidence="read")
+        return {"events": [ev["event_id"]],
+                "extra": {"snapshot_path": rel,
+                          "catalog_sha256": sha256_bytes(data),
+                          "up_to_event_id": up_to_event,
+                          "up_to_line_number": up_to_line}}
+
+    return transact(lib, "checkpoint write", body, gate="catalog")
+
+
 def build_parser():
     p = argparse.ArgumentParser(
         prog=CLI_NAME,
@@ -5680,6 +6621,23 @@ def build_parser():
     sp.add_argument("--confirm-entity", default=None)
     sp.add_argument("--approved-by", default=None)
 
+    sp = sub.add_parser("intake")
+    isub = sp.add_subparsers(dest="intake_command", required=True)
+    sp2 = isub.add_parser("survey")
+    sp2.add_argument("roots", nargs="*",
+                     help="user-confirmed roots to survey "
+                          "(default: managed zone + registered "
+                          "project roots)")
+    sp2 = isub.add_parser("wave")
+    sp2.add_argument("--root", default=None,
+                     help="intake root inside the managed zone "
+                          "(default: the managed zone)")
+
+    sp = sub.add_parser("checkpoint")
+    csub = sp.add_subparsers(dest="checkpoint_command",
+                             required=True)
+    csub.add_parser("write")
+
     sub.add_parser("rebuild")
     sp = sub.add_parser("manifest")
     msub = sp.add_subparsers(dest="manifest_command", required=False)
@@ -5749,6 +6707,12 @@ def dispatch(lib, args):
         return cmd_reheat(lib, args)
     if cmd == "search":
         return cmd_search(lib, args)
+    if cmd == "intake":
+        if args.intake_command == "survey":
+            return cmd_intake_survey(lib, args)
+        return cmd_intake_wave(lib, args)
+    if cmd == "checkpoint":
+        return cmd_checkpoint_write(lib, args)
     if cmd == "rebuild":
         return cmd_rebuild(lib, args)
     if cmd == "manifest":
