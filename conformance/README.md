@@ -88,6 +88,10 @@ conformance/
     test_g12_migrate.py   G12 A6 writer migrate: cutover proof,
                           generation-1 reader halt, half-state
                           completion, idempotency
+    test_g13_release_b.py G13 Release B audit and repair (B1-B5):
+                          fixity audit, suspect clear, supersede,
+                          transition recovery, card reproject,
+                          crash fixtures at the three B failpoints
 ```
 
 ## Running
