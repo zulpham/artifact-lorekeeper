@@ -676,6 +676,210 @@ class Library:
         except (ValueError, UnicodeDecodeError):
             return None, "sidecar_unparseable"
 
+    def _checkpoint_start(self, parsed, unsupported_at, candidate):
+        """Validate the last checkpoint event as a replay starting
+        point. Returns (records, start_line, malformed, pending,
+        commits, remote_verified) or None to fall closed to full
+        replay. The pre-checkpoint scan re-derives exactly what full
+        replay derives for lines 1..up_to_line_number WITHOUT
+        applying them to records: the malformed report (it covers
+        the whole journal) and the transition bookkeeping
+        (pending prepares, commits, remote verifications) that a
+        snapshot of records alone cannot carry."""
+        idx, _raw, obj, _bad = candidate
+        # A checkpoint recorded under a newer schema_version than
+        # this reader supports is rejected outright; so is one
+        # sitting at or after the first unsupported line (trusting
+        # an event replay itself refuses to reach would jump over
+        # the fail-closed stop).
+        if obj.get("schema_version") not in SUPPORTED_SCHEMA_VERSIONS:
+            return None
+        if unsupported_at is not None and unsupported_at <= idx:
+            return None
+        if obj.get("entity_id") != "sys_journal":
+            return None
+        pay = obj.get("payload")
+        if not isinstance(pay, dict) or set(pay) == {"sidecar"}:
+            return None  # sidecar checkpoint payloads: full replay
+        if V.validate_event(obj):
+            return None
+        up_to = pay.get("up_to_line_number")
+        if not isinstance(up_to, int) or isinstance(up_to, bool) \
+                or up_to < 1 or up_to >= idx or up_to > len(parsed):
+            return None
+        line_obj = parsed[up_to - 1][2]
+        if line_obj is None \
+                or line_obj.get("event_id") != pay.get("up_to_event_id"):
+            return None
+        # Support scan: no unknown schema_version / event_type in
+        # lines 1..up_to_line_number.
+        for p_idx, _p_raw, p_obj, _p_bad in parsed:
+            if p_idx > up_to:
+                break
+            if p_obj is None:
+                continue
+            if p_obj.get("schema_version") \
+                    not in SUPPORTED_SCHEMA_VERSIONS:
+                return None
+            if p_obj.get("event_type") not in EVENT_TYPE_SET:
+                return None
+        # A supersede crossing the checkpoint boundary in either
+        # direction breaks equivalence with full replay (a later
+        # correction of a snapshotted event is not baked in; an
+        # earlier correction of a later event would be lost), so
+        # fall closed.
+        line_of = {p[2]["event_id"]: p[0] for p in parsed
+                   if p[2] and "event_id" in p[2]}
+        for p_idx, _p_raw, p_obj, _p_bad in parsed:
+            if p_obj is None:
+                continue
+            if unsupported_at is not None and p_idx >= unsupported_at:
+                break
+            if p_obj.get("event_type") != "supersede":
+                continue
+            spay = p_obj.get("payload") or {}
+            if not isinstance(spay, dict):
+                continue
+            target_line = line_of.get(spay.get("supersedes_event_id"))
+            if target_line is not None \
+                    and (p_idx <= up_to) != (target_line <= up_to):
+                return None
+        snap_rel = pay.get("snapshot_path") or ""
+        if os.path.isabs(snap_rel):
+            return None
+        snap_path = os.path.join(self.home, snap_rel)
+        home_real = os.path.realpath(self.home)
+        snap_real = os.path.realpath(snap_path)
+        if snap_real != home_real and not snap_real.startswith(
+                home_real + os.sep):
+            return None
+        if os.path.islink(snap_path) or not os.path.isfile(snap_path):
+            return None
+        try:
+            if sha256_file(snap_path) != pay.get("catalog_sha256"):
+                return None
+            with open(snap_path, "rb") as fh:
+                snap = json.loads(fh.read().decode("utf-8"))
+        except (OSError, ValueError, UnicodeDecodeError):
+            return None
+        if not isinstance(snap, dict) \
+                or not isinstance(snap.get("records"), dict):
+            return None
+        records = {}
+        for eid, rec in snap["records"].items():
+            if not isinstance(eid, str) or not isinstance(rec, dict):
+                return None
+            if rec.get("entity_id") != eid:
+                return None
+            if rec.get("kind") not in ("artifact", "project"):
+                return None
+            if rec.get("tier") not in TIERS:
+                return None
+            if rec["kind"] == "artifact" and rec.get("origin") not in (
+                    "born", "swept", "legacy"):
+                return None  # origin recoverable only by full replay
+            for key in ("_legacy",):
+                if key in rec and not isinstance(rec[key], bool):
+                    return None
+            for key in ("_evaluated", "_activity_max"):
+                if rec.get(key) is not None \
+                        and not isinstance(rec.get(key), str):
+                    return None
+            merged = default_record(eid)
+            merged.update(rec)
+            records[eid] = merged
+        # Pre-checkpoint scan: malformed derivation + transition
+        # bookkeeping, mirroring the main pass exactly (sidecar
+        # resolution first, then supersede corrections from
+        # supersedes at or before the checkpoint, then validation).
+        known_ids = {p[2]["event_id"]: p[2] for p in parsed
+                     if p[2] and "event_id" in p[2]}
+        corrections = {}
+        superseded_once = set()
+        for p_idx, _p_raw, p_obj, _p_bad in parsed:
+            if p_idx > up_to:
+                break
+            if p_obj is None or p_obj.get("event_type") != "supersede":
+                continue
+            spay = p_obj.get("payload") or {}
+            if not isinstance(spay, dict):
+                continue
+            target = spay.get("supersedes_event_id")
+            if target not in known_ids or target in superseded_once:
+                continue
+            superseded_once.add(target)
+            corrected = spay.get("corrected_payload")
+            target_obj = known_ids[target]
+            if target_obj.get("event_type") == "create" \
+                    and isinstance(corrected, dict) \
+                    and "origin" not in corrected:
+                target_pay = target_obj.get("payload") or {}
+                if isinstance(target_pay, dict) \
+                        and set(target_pay) == {"sidecar"}:
+                    resolved, err = self._resolve_sidecar(target_pay)
+                    if err is None:
+                        target_pay = resolved
+                if isinstance(target_pay, dict) \
+                        and "origin" in target_pay:
+                    corrected = dict(corrected)
+                    corrected["origin"] = target_pay["origin"]
+            corrections[target] = corrected
+        malformed, pending, commits, remote = [], {}, {}, {}
+        for p_idx, p_raw, p_obj, p_bad in parsed:
+            if p_idx > up_to:
+                break
+            if p_bad or p_obj is None:
+                malformed.append({
+                    "journal_line_number": p_idx,
+                    "raw_sha256": sha256_bytes(p_raw),
+                    "reason": "unparseable",
+                    "raw_base64": base64.b64encode(p_raw).decode(
+                        "ascii")})
+                continue
+            payload = dict(p_obj.get("payload") or {})
+            if set(payload) == {"sidecar"}:
+                resolved, err = self._resolve_sidecar(payload)
+                if err:
+                    malformed.append({
+                        "journal_line_number": p_idx,
+                        "raw_sha256": sha256_bytes(p_raw),
+                        "reason": err,
+                        "raw_base64": base64.b64encode(p_raw).decode(
+                            "ascii")})
+                    continue
+                payload = resolved
+            effective = p_obj
+            if p_obj.get("event_id") in corrections:
+                effective = dict(p_obj)
+                payload = dict(corrections[p_obj["event_id"]])
+                effective["payload"] = payload
+            if V.validate_event({**effective, "payload": payload}):
+                malformed.append({
+                    "journal_line_number": p_idx,
+                    "raw_sha256": sha256_bytes(p_raw),
+                    "reason": "schema_violation",
+                    "raw_base64": base64.b64encode(p_raw).decode(
+                        "ascii")})
+                continue
+            etype = p_obj["event_type"]
+            if etype == "remote_verify":
+                remote[payload["archive_path"]] = payload
+            elif etype == "transition_prepare":
+                for item in payload["items"]:
+                    pending[(payload["dry_run_id"],
+                             item["entity_id"])] = p_obj
+            elif etype == "transition_commit":
+                commits[payload["dry_run_id"]] = {
+                    **p_obj, "payload": payload}
+                for item in payload["items"]:
+                    pending.pop((payload["dry_run_id"],
+                                 item["entity_id"]), None)
+            elif etype == "transition_fail":
+                for item in payload.get("items", []):
+                    pending.pop((payload["dry_run_id"],
+                                 item["entity_id"]), None)
+        return records, up_to, malformed, pending, commits, remote
+
     def replay(self, now=None):
         """Pure replay. Returns a state dict; never writes anything."""
         now = now or datetime.now(timezone.utc)
@@ -704,67 +908,54 @@ class Library:
                 unsupported_at = idx
                 break
 
-        # Checkpoint: last valid checkpoint event; trusted only if the
-        # support scan of lines 1..up_to_line_number is clean and the
-        # snapshot file exists with a matching checksum.
+        # Checkpoint (A23): an optimization hint ONLY. The LAST
+        # checkpoint event is the only candidate; if it fails any
+        # check, replay falls closed to the full journal (an earlier
+        # valid checkpoint is not resurrected -- the newest claim
+        # about the snapshot state is the one that must hold).
+        # Trusted only if ALL of: the checkpoint event itself is
+        # supported-schema and schema-valid; the support scan of
+        # lines 1..up_to_line_number finds no unknown schema_version
+        # or event_type (a checkpoint never jumps over an unsupported
+        # event); up_to_event_id names the event on that line; the
+        # snapshot path stays inside the library home, is a regular
+        # non-symlink file, and its checksum matches; every artifact
+        # record in the snapshot carries `origin` (a snapshot lacking
+        # it is not a valid starting point for origin -- recover only
+        # by full replay); and no supersede after the checkpoint
+        # corrects an event at or before it (the correction is not
+        # baked into the snapshot, so equivalence would break).
         start_records = {}
         start_line = 0
         checkpoint_used = False
+        pre_malformed = []
+        pre_pending, pre_commits, pre_remote = {}, {}, {}
         candidates = [p for p in parsed
                       if p[2] and p[2].get("event_type") == "checkpoint"]
         if candidates:
-            idx, raw, obj, bad = candidates[-1]
-            pay = obj.get("payload") or {}
-            up_to = pay.get("up_to_line_number") or 0
-            snap_rel = pay.get("snapshot_path") or ""
-            snap_path = os.path.join(self.home, snap_rel)
-            clean = all(
-                (p[2] is None) or (
-                    p[2].get("schema_version") in SUPPORTED_SCHEMA_VERSIONS
-                    and p[2].get("event_type") in EVENT_TYPE_SET)
-                for p in parsed if p[0] <= up_to)
-            if (clean and up_to <= len(parsed)
-                    and (unsupported_at is None or unsupported_at > up_to)
-                    and os.path.exists(snap_path)
-                    and sha256_file(snap_path) == pay.get("catalog_sha256")):
-                try:
-                    with open(snap_path, "rb") as fh:
-                        snap = json.loads(fh.read().decode("utf-8"))
-                    start_records = {eid: dict(rec) for eid, rec
-                                     in snap["records"].items()}
-                    start_line = up_to
-                    checkpoint_used = True
-                except (ValueError, KeyError, UnicodeDecodeError):
-                    start_records, start_line = {}, 0
+            got = self._checkpoint_start(parsed, unsupported_at,
+                                         candidates[-1])
+            if got is not None:
+                (start_records, start_line, pre_malformed,
+                 pre_pending, pre_commits, pre_remote) = got
+                checkpoint_used = True
 
         state = {
             "records": start_records,
-            "malformed": [],
+            "malformed": list(pre_malformed),
             "incomplete": False,
             "unsupported_at": None,
             "checkpoint_used": checkpoint_used,
             "evaluated": {},       # entity_id -> latest state-defining event
             "activity": {},        # entity_id -> max activity ts (str)
-            "pending_prepares": {},  # (dry_run_id, entity_id) -> prepare ev
-            "remote_verified": {},   # dry_run_id -> remote_verify payload
-            "commits": {},           # dry_run_id -> commit event
+            "pending_prepares": pre_pending,
+            "remote_verified": pre_remote,
+            "commits": pre_commits,
         }
         records = state["records"]
         for eid, rec in records.items():
             state["evaluated"][eid] = rec.get("_evaluated")
             state["activity"][eid] = rec.get("_activity_max")
-
-        # Unparseable lines at or before a trusted checkpoint still belong
-        # in the derived malformed report (it covers the whole journal).
-        if start_line:
-            for idx, raw, obj, bad in parsed:
-                if idx <= start_line and bad:
-                    state["malformed"].append({
-                        "journal_line_number": idx,
-                        "raw_sha256": sha256_bytes(raw),
-                        "reason": "unparseable",
-                        "raw_base64": base64.b64encode(raw).decode("ascii"),
-                    })
         # Supersede pre-pass over the events we will apply.
         events = []
         for idx, raw, obj, bad in parsed:
@@ -869,7 +1060,14 @@ class Library:
         ts = obj["ts"]
         if etype in STATE_DEFINING and ent not in ("sys_policy", "sys_journal"):
             state["evaluated"][ent] = obj["event_id"]
-        if etype in ACTIVITY_TYPES and ent not in ("sys_policy", "sys_journal"):
+        # A legacy create is intake bookkeeping, not activity: the
+        # file's clock is its modification time, inferred, until a
+        # semantic update/access/reheat proves journal activity
+        # (SKILL.md Temperature: legacy entries fall back to mtime
+        # with temperature_inferred true).
+        if etype in ACTIVITY_TYPES \
+                and ent not in ("sys_policy", "sys_journal") \
+                and not (etype == "create" and payload.get("legacy")):
             cur = state["activity"].get(ent)
             if cur is None or ts > cur:
                 state["activity"][ent] = ts
@@ -1006,11 +1204,21 @@ class Library:
         for ent, rec in state["records"].items():
             rec["_evaluated"] = state["evaluated"].get(ent)
             act = state["activity"].get(ent)
+            # A physically transitioned tier (archive_path set by a
+            # commit) is state, never re-derived. A merely derived
+            # tier -- including one restored from a checkpoint
+            # snapshot taken earlier -- is recomputed from age, so
+            # checkpoint replay and full replay agree at any `now`.
+            physical = bool(rec.get("archive_path"))
             if act:
                 rec["last_activity_ts"] = act
                 rec["temperature_inferred"] = False
                 age = (now - parse_iso(act)).total_seconds()
-                if rec["tier"] == "Hot" and not rec.get("_legacy"):
+                if not physical and not rec.get("_legacy"):
+                    rec["tier"] = self._temperature_for_age(age, policy)
+                elif not physical and rec.get("_legacy"):
+                    # Legacy entry with later semantic activity: the
+                    # journal clock governs from that activity on.
                     rec["tier"] = self._temperature_for_age(age, policy)
             elif rec.get("_legacy"):
                 rec["temperature_inferred"] = True
@@ -1020,8 +1228,9 @@ class Library:
                         os.path.getmtime(path), tz=timezone.utc)
                     rec["last_activity_ts"] = iso(mtime)
                     age = (now - mtime).total_seconds()
-                    if rec["tier"] == "Hot":
-                        rec["tier"] = self._temperature_for_age(age, policy)
+                    if not physical:
+                        rec["tier"] = self._temperature_for_age(
+                            age, policy)
 
     @staticmethod
     def _temperature_for_age(age_seconds, policy):
