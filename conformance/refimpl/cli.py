@@ -14,15 +14,18 @@ postcondition check, and one structured JSON envelope on stdout:
 {result, operation, events, entities, risks, next_action, ...}.
 Agents never call append and rebuild separately.
 
-Release A scope (pk-000415 rows A1-A20). Deferred rows are
-NOT implemented and are named as such: A21 intake survey and A22
-intake wave (the amnesty protocol is its own workflow), A23
-checkpoint write (an optimization; replay stays correct without
-it). Releases B/C/D are refused by the capability table below,
-per D6/D11. A6 writer migrate arrived with the stage-2 promotion
-gate: it is authorized only on a clean writer preflight (the
-shadow), and it authenticates the policy ``writer`` field through
-the ``writer_migration`` event (see ``activation``).
+Release A scope (pk-000415 rows A1-A20) plus Release B audit and
+repair (rows B1-B5: ``audit``, ``suspect clear``, ``repair
+supersede``, ``recover transitions``, ``project reproject``).
+Deferred rows are NOT implemented and are named as such: A21
+intake survey and A22 intake wave (the amnesty protocol is its
+own workflow), A23 checkpoint write (an optimization; replay
+stays correct without it). Releases C/D are refused by the
+capability table below, per D6/D11. A6 writer migrate arrived
+with the stage-2 promotion gate: it is authorized only on a
+clean writer preflight (the shadow), and it authenticates the
+policy ``writer`` field through the ``writer_migration`` event
+(see ``activation``).
 
 Capability gates (D11) in this contract generation: the published
 policy object carries exactly its specified fields, so gates are
@@ -58,17 +61,19 @@ from . import search as search_mod
 from . import sweep as sweep_mod
 from . import vocabulary as vocab_mod
 from schemas import registry as R
+from schemas import validate as V
 
 CLI_NAME = "artifact-lorekeeper"
-CLI_VERSION = "2.0.0-a2"
+CLI_VERSION = "2.0.0-b1"
 
-# D11 capability table for this release stage (D6): Release A
-# capabilities are on; B (audit), C (warm/cold), D (frozen/deletion)
-# are refused until their own promotion gates pass.
+# D11 capability table for this release stage (D6): Release A and
+# B (audit/repair) capabilities are on; C (warm/cold) and D
+# (frozen/deletion) are refused until their own promotion gates
+# pass.
 CAPABILITIES = {
     "catalog": True,
     "project_index": True,
-    "audit": False,
+    "audit": True,
     "warm_transition": False,
     "cold_transition": False,
     "frozen_transition": False,
@@ -1483,13 +1488,968 @@ def cmd_manifest(lib, args):
 
 
 # ---------------------------------------------------------------------
+# B1-B5 audit and repair (Release B)
+# ---------------------------------------------------------------------
+
+def _journal_events(lib):
+    """Parsed journal events in order, sidecar payloads resolved.
+    Unparseable lines are skipped here; replay owns their reporting."""
+    out = []
+    for raw in lib._read_journal_lines():
+        try:
+            obj = json.loads(raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            continue
+        if not isinstance(obj, dict):
+            continue
+        pay = obj.get("payload") or {}
+        if isinstance(pay, dict) and set(pay) == {"sidecar"}:
+            resolved, err = lib._resolve_sidecar(pay)
+            if err is None:
+                obj = {**obj, "payload": resolved}
+        out.append(obj)
+    return out
+
+
+def _transition_envelope(items):
+    """Envelope entity for a transition event: the single item's
+    artifact id for a one-item transition, else sys_journal (the
+    registry envelope rule)."""
+    if len(items) == 1:
+        return items[0]["entity_id"]
+    return "sys_journal"
+
+
+def _fsync_parent(path):
+    parent = os.path.dirname(path)
+    if parent and os.path.isdir(parent):
+        try:
+            fsync_dir(parent)
+        except OSError:
+            pass  # deletion already happened; a re-run converges
+
+
+def _hash_budget(lib):
+    try:
+        return lib.policy().get("streaming_hash_max_seconds", 60)
+    except (OSError, ValueError):
+        return 60
+
+
+def cmd_audit(lib, args):
+    """B1 audit: periodic fixity audit (pk-000415 row B1).
+
+    Never emits access events and never modifies an audited file.
+    Population: artifact records that are not deleted and whose
+    source has not been removed by a transition. Already-suspect
+    entities are reported, never re-audited as new findings, which
+    makes a re-run idempotent. Per fresh mismatch:
+    checksum_backfill (mismatched) then audit_suspect; per missing
+    file: audit_suspect (missing_file). Qualifying swept-entry
+    drift (spec sweep item 7, the same exemption A10/A13 carry)
+    refreshes the provisional baseline with one update instead of
+    raising suspicion. Entities with no recorded baseline
+    (legacy_unverified / oversized) are counted unverified and
+    never silently baselined by an audit. The report is written
+    atomically to reports/ before the closing rebuild; suspect
+    payloads name its path, predetermined before the first append.
+    """
+    def body(lib, state):
+        records = state["records"]
+        population = [
+            eid for eid in sorted(records)
+            if records[eid].get("kind") == "artifact"
+            and not records[eid].get("deleted")
+            and not records[eid].get("source_removed")
+            and records[eid].get("path_or_root")]
+        reports_dir = os.path.join(lib.home, "reports")
+        os.makedirs(reports_dir, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        report_path = os.path.join(
+            reports_dir, f"audit-{stamp}-{os.urandom(3).hex()}.json")
+        budget = _hash_budget(lib)
+        events, findings = [], []
+        newly_suspect, already_suspect, refreshed = [], [], []
+        verified = 0
+        events_all = None
+        for index, eid in enumerate(population):
+            if index:
+                FP.hit("audit.between_entities")
+            rec = records[eid]
+            path = rec["path_or_root"]
+            recorded = rec.get("sha256")
+            finding = {"entity_id": eid, "path": path,
+                       "recorded_sha256": recorded,
+                       "observed_sha256": None}
+            if rec.get("trust_state") == "suspect":
+                already_suspect.append(eid)
+                finding["outcome"] = "already_suspect"
+                findings.append(finding)
+                continue
+            if not os.path.isfile(path):
+                ev = lib._append_unlocked(
+                    "audit_suspect", eid,
+                    {"reason": "missing_file",
+                     "observed_sha256": None,
+                     "report_path": report_path})
+                events.append(ev["event_id"])
+                newly_suspect.append(eid)
+                finding["outcome"] = "missing"
+                findings.append(finding)
+                continue
+            sha, done = _streaming_hash(path, budget)
+            if not done:
+                finding["outcome"] = "inconclusive"
+                findings.append(finding)
+                continue
+            finding["observed_sha256"] = sha
+            if recorded is None:
+                finding["outcome"] = "no_baseline"
+                findings.append(finding)
+                continue
+            if sha == recorded:
+                verified += 1
+                finding["outcome"] = "verified"
+                findings.append(finding)
+                continue
+            if rec.get("origin") == "swept" and rec.get(
+                    "hash_status") == "baseline_recorded":
+                if events_all is None:
+                    events_all = sweep_mod._effective_events(lib)
+                if sweep_mod._drift_qualifies(lib, events_all, eid,
+                                              recorded):
+                    ev = lib._append_unlocked(
+                        "update", eid,
+                        {"path": path, "new_path": None,
+                         "size": os.path.getsize(path), "sha256": sha,
+                         "hash_status": "baseline_recorded"})
+                    events.append(ev["event_id"])
+                    refreshed.append(eid)
+                    finding["outcome"] = "drift_refreshed"
+                    findings.append(finding)
+                    continue
+            ev = lib._append_unlocked(
+                "checksum_backfill", eid,
+                {"sha256": sha, "size": os.path.getsize(path),
+                 "result": "mismatched"})
+            events.append(ev["event_id"])
+            ev = lib._append_unlocked(
+                "audit_suspect", eid,
+                {"reason": "checksum_mismatch",
+                 "observed_sha256": sha, "report_path": report_path})
+            events.append(ev["event_id"])
+            newly_suspect.append(eid)
+            finding["outcome"] = "mismatched"
+            findings.append(finding)
+        checked = len(population)
+        # unverified_percent is the share of checked entities NOT
+        # verified in this run -- already-suspect, missing,
+        # mismatched, no-baseline and inconclusive all count. It is
+        # a coverage figure ("not verified"), never a tamper rate.
+        unverified_percent = round(
+            100.0 * (checked - verified) / checked, 2) if checked \
+            else 0.0
+        mismatched_count = sum(
+            1 for f in findings if f["outcome"] == "mismatched")
+        missing_count = sum(
+            1 for f in findings if f["outcome"] == "missing")
+        report = {
+            "generated_utc": iso(datetime.now(timezone.utc)),
+            "checked": checked, "verified": verified,
+            "mismatched": mismatched_count,
+            "missing": missing_count,
+            "newly_suspect": newly_suspect,
+            "already_suspect": already_suspect,
+            "drift_refreshed": refreshed,
+            "unverified_percent": unverified_percent,
+            "findings": findings,
+        }
+        atomic_write(report_path,
+                     (json.dumps(report, indent=1, sort_keys=True)
+                      + "\n").encode("utf-8"))
+        risks = []
+        if newly_suspect:
+            risks.append(
+                f"{len(newly_suspect)} entities newly suspect: "
+                + ", ".join(newly_suspect))
+        inconclusive = [f["entity_id"] for f in findings
+                        if f["outcome"] == "inconclusive"]
+        if inconclusive:
+            risks.append(
+                "fixity inconclusive (streaming hash budget) for: "
+                + ", ".join(inconclusive))
+        return {"events": events,
+                "entities": newly_suspect + refreshed,
+                "risks": risks,
+                "next_action": "suspect clear" if newly_suspect
+                               else None,
+                "extra": {"checked": checked, "verified": verified,
+                          "mismatched": mismatched_count,
+                          "missing": missing_count,
+                          "newly_suspect": newly_suspect,
+                          "already_suspect": already_suspect,
+                          "drift_refreshed": refreshed,
+                          "unverified_percent": unverified_percent,
+                          "report_path": report_path}}
+
+    return transact(lib, "audit", body, gate="audit")
+
+
+def _pre_suspect_baseline(lib, entity_id):
+    """The last verified baseline sha256 before the entity became
+    suspect, from journal history (supersede corrections applied).
+
+    The catalog record cannot answer this: B1's checksum_backfill
+    overwrites the catalog sha with the observed tampered hash.
+    Baseline-defining events are create/update, checksum_backfill
+    with result baseline_recorded/matched (a mismatched backfill
+    records observed bytes, never a baseline), suspect_clear,
+    reheat, and a transition_commit item's source_sha256. The
+    baseline is frozen at the first audit_suspect since the last
+    clear, so post-suspect writes cannot move it."""
+    baseline = None
+    frozen = None
+    suspect_open = False
+    for ev in sweep_mod._effective_events(lib):
+        pay = ev.get("payload") or {}
+        if not isinstance(pay, dict):
+            continue
+        etype = ev.get("event_type")
+        if etype == "transition_commit":
+            for it in pay.get("items", []):
+                if it.get("entity_id") == entity_id \
+                        and it.get("source_sha256"):
+                    baseline = it["source_sha256"]
+            continue
+        if ev.get("entity_id") != entity_id:
+            continue
+        if etype in ("create", "update", "reheat"):
+            if pay.get("sha256"):
+                baseline = pay["sha256"]
+        elif etype == "checksum_backfill":
+            if pay.get("result") in ("baseline_recorded", "matched") \
+                    and pay.get("sha256"):
+                baseline = pay["sha256"]
+        elif etype == "suspect_clear":
+            if pay.get("verified_sha256"):
+                baseline = pay["verified_sha256"]
+            suspect_open = False
+            frozen = None
+        elif etype == "audit_suspect":
+            if not suspect_open:
+                frozen = baseline
+                suspect_open = True
+    return frozen if suspect_open else baseline
+
+
+def _latest_commit_item(lib, entity_id):
+    """(commit payload, item) of the newest transition_commit that
+    carries this entity, or (None, None)."""
+    found = (None, None)
+    for ev in sweep_mod._effective_events(lib):
+        if ev.get("event_type") != "transition_commit":
+            continue
+        pay = ev.get("payload") or {}
+        for it in pay.get("items", []):
+            if it.get("entity_id") == entity_id:
+                found = (pay, it)
+    return found
+
+
+def cmd_suspect_clear(lib, args):
+    """B2 suspect clear: the only way back from suspect.
+
+    Explicit user confirmation is a precondition, not a capability:
+    the invocation must name the entity, the resolution reason,
+    the approver, and the sha256 the approver verified. Fresh
+    verification under the lock re-reads and re-hashes the file;
+    if the bytes do not match the approved hash, nothing is
+    appended and the entity stays suspect.
+
+    Blessing new bytes is never silent: when the verified hash
+    differs from the pre-suspect baseline (journal history, see
+    _pre_suspect_baseline), clearing requires the explicit
+    --accept-new-baseline flag, and the envelope names the
+    previous baseline and the risk either way.
+
+    A missing file normally cannot be verified and cannot be
+    cleared. The one defined exit is a source-removed entity
+    (e.g. B4 conflict, operator restored the committed bytes,
+    recovery completed and deleted the source while trust stayed
+    suspect): the transition archive still exists and the
+    approved hash equals the commit item's source_sha256. The
+    suspect_clear payload schema (additionalProperties: false)
+    has no field for the verification basis, so the basis is
+    recorded in the envelope and appended to resolution_reason."""
+    missing = [name for name, value in (
+        ("--resolution-reason", args.resolution_reason),
+        ("--approved-by", args.approved_by),
+        ("--expected-sha256", args.expected_sha256)) if not value]
+    if missing:
+        raise CliBlocked(
+            ["suspect clear requires explicit user confirmation "
+             "naming the entity, the resolution reason, the "
+             "approver, and the verified sha256; missing: "
+             + ", ".join(missing)],
+            next_action="suspect clear")
+    expected = args.expected_sha256.lower()
+    if len(expected) != 64 or any(
+            c not in "0123456789abcdef" for c in expected):
+        raise CliBlocked(
+            ["--expected-sha256 must be a 64-character hex sha256"])
+
+    def body(lib, state):
+        rec = _record_or_block(state, args.entity_id)
+        if rec.get("trust_state") != "suspect":
+            raise CliBlocked(
+                [f"entity {args.entity_id} is not suspect "
+                 f"(trust_state={rec.get('trust_state')}); there is "
+                 "nothing to clear"])
+        path = rec.get("path_or_root")
+        baseline = _pre_suspect_baseline(lib, args.entity_id)
+        resolution_reason = args.resolution_reason
+        if path and os.path.isfile(path):
+            sha, done = _streaming_hash(path, _hash_budget(lib))
+            if not done:
+                raise CliBlocked(
+                    ["fresh verification inconclusive: streaming "
+                     "hash exceeded its time budget; entity "
+                     "remains suspect"],
+                    entity={"entity_id": args.entity_id,
+                            "path": path},
+                    previous_baseline_sha256=baseline)
+            if sha != expected:
+                raise CliBlocked(
+                    ["fresh verification still mismatches the "
+                     f"approved sha256 (observed {sha}); entity "
+                     "remains suspect and nothing was appended"],
+                    next_action="suspect clear",
+                    entity={"entity_id": args.entity_id,
+                            "path": path},
+                    observed_sha256=sha, expected_sha256=expected,
+                    previous_baseline_sha256=baseline)
+            verified = sha
+            new_size = os.path.getsize(path)
+            basis = "file"
+        else:
+            # Missing file: only the source-removed archive basis
+            # can clear (see docstring). Everything else stays
+            # suspect, fail-closed.
+            commit, item = _latest_commit_item(lib, args.entity_id)
+            archive = (commit or {}).get("archive_path")
+            if not rec.get("source_removed") or commit is None:
+                raise CliBlocked(
+                    [f"artifact file missing at verification time: "
+                     f"{path}; a missing file cannot be verified "
+                     "and cannot be cleared"],
+                    entity={"entity_id": args.entity_id,
+                            "path": path},
+                    previous_baseline_sha256=baseline)
+            if expected != item.get("source_sha256"):
+                raise CliBlocked(
+                    ["source-removed entity can only clear against "
+                     "the transition commit's source_sha256 "
+                     f"({item.get('source_sha256')}); the approved "
+                     f"sha256 {expected} does not match it and "
+                     "nothing was appended"],
+                    next_action="suspect clear",
+                    entity={"entity_id": args.entity_id,
+                            "path": path},
+                    expected_sha256=expected,
+                    previous_baseline_sha256=baseline)
+            if not archive or not os.path.isfile(archive):
+                raise CliBlocked(
+                    [f"transition archive missing at verification "
+                     f"time: {archive}; the archive basis cannot "
+                     "be verified and the entity remains suspect"],
+                    entity={"entity_id": args.entity_id,
+                            "path": path},
+                    previous_baseline_sha256=baseline)
+            archive_sha, done = _streaming_hash(
+                archive, _hash_budget(lib))
+            if not done or archive_sha != commit.get(
+                    "archive_sha256"):
+                raise CliBlocked(
+                    ["transition archive does not verify against "
+                     "the commit's archive_sha256; the archive "
+                     "basis is refused and the entity remains "
+                     "suspect"],
+                    entity={"entity_id": args.entity_id,
+                            "path": path},
+                    previous_baseline_sha256=baseline)
+            verified = expected
+            new_size = None
+            basis = "transition_archive"
+            resolution_reason = (
+                f"{args.resolution_reason} [verification basis: "
+                f"source removed by transition dry-run "
+                f"{commit.get('dry_run_id')}; archive {archive} "
+                "exists and verifies against the commit "
+                "archive_sha256; approved sha256 equals the commit "
+                "item source_sha256]")
+        risks = []
+        if verified != baseline:
+            risk = (
+                "new_baseline_accepted: verified sha256 "
+                f"{verified} differs from the pre-suspect baseline "
+                f"{baseline}; clearing blesses new bytes on the "
+                f"approver's authority ({args.approved_by})")
+            if not getattr(args, "accept_new_baseline", False):
+                raise CliBlocked(
+                    ["new_baseline_not_accepted: verified sha256 "
+                     f"{verified} differs from the pre-suspect "
+                     f"baseline {baseline}; blessing new bytes "
+                     "requires the explicit --accept-new-baseline "
+                     "flag and nothing was appended"],
+                    next_action="suspect clear",
+                    entity={"entity_id": args.entity_id,
+                            "path": path},
+                    verified_sha256=verified,
+                    previous_baseline_sha256=baseline,
+                    verification_basis=basis)
+            risks.append(risk)
+        ev = lib._append_unlocked(
+            "suspect_clear", args.entity_id,
+            {"resolution_reason": resolution_reason,
+             "verified_sha256": verified,
+             "new_size": new_size,
+             "new_hash_status": "baseline_recorded",
+             "approved_by": args.approved_by})
+        return {"events": [ev["event_id"]],
+                "entities": [args.entity_id],
+                "risks": risks,
+                "extra": {"entity": {"entity_id": args.entity_id,
+                                     "path": path},
+                          "new_hash_status": "baseline_recorded",
+                          "verified_sha256": verified,
+                          "previous_baseline_sha256": baseline,
+                          "verification_basis": basis}}
+
+    return transact(lib, "suspect clear", body, gate="audit")
+
+
+def cmd_repair_supersede(lib, args):
+    """B3 repair supersede: correct one journal event's payload.
+
+    The supersede event carries the same entity_id as the corrected
+    event and corrected_payload as the COMPLETE replacement
+    payload. Refused, fail-closed: unknown target, target belonging
+    to another entity, superseding a supersede (replay's pre-pass
+    reads raw supersede payloads, so the correction could not take
+    effect), a second supersede of the same target (a fork, which
+    replay derives as suspect -- this command does not knowingly
+    create one), and a corrected payload that fails the target
+    event type's registry schema."""
+    missing = [name for name, value in (
+        ("--supersedes-event-id", args.supersedes_event_id),
+        ("--corrected-payload", args.corrected_payload))
+        if not value]
+    if missing:
+        raise CliBlocked(
+            ["repair supersede requires the target event id and "
+             "the complete corrected payload; missing: "
+             + ", ".join(missing)],
+            next_action="repair supersede")
+    try:
+        corrected = json.loads(args.corrected_payload)
+    except ValueError as exc:
+        raise CliBlocked(
+            [f"--corrected-payload is not valid JSON: {exc}"])
+    if not isinstance(corrected, dict):
+        raise CliBlocked(
+            ["--corrected-payload must be a JSON object (the "
+             "complete replacement payload)"])
+
+    def body(lib, state):
+        events = _journal_events(lib)
+        target = next(
+            (ev for ev in events
+             if ev.get("event_id") == args.supersedes_event_id), None)
+        if target is None:
+            raise CliBlocked(
+                [f"supersede target not found: "
+                 f"{args.supersedes_event_id}"])
+        if target.get("entity_id") != args.entity_id:
+            raise CliBlocked(
+                [f"supersede target {args.supersedes_event_id} "
+                 f"belongs to entity {target.get('entity_id')}, "
+                 f"not {args.entity_id}; refused"])
+        if target.get("event_type") == "supersede":
+            raise CliBlocked(
+                ["superseding a supersede event is refused: the "
+                 "correction could not take effect in replay"])
+        for ev in events:
+            if ev.get("event_type") == "supersede" and (
+                    ev.get("payload") or {}).get(
+                    "supersedes_event_id") == args.supersedes_event_id:
+                raise CliBlocked(
+                    [f"event {args.supersedes_event_id} already has "
+                     "a supersede; a second one would be a fork "
+                     "and is refused"])
+        errors = V.validate_event({**target, "payload": corrected})
+        if errors:
+            # Name the failing fields, never the raw schema
+            # machinery (oneOf branch noise, regex patterns).
+            cleaned = []
+            for err in errors:
+                text = str(err)
+                if "oneOf matched" in text:
+                    continue
+                if " does not match " in text:
+                    text = text.split(" does not match ")[0] \
+                        + " has an invalid format"
+                if text not in cleaned:
+                    cleaned.append(text)
+            if not cleaned:
+                cleaned = ["payload does not match the required "
+                           "shape"]
+            summary = "; ".join(cleaned[:3])
+            if len(cleaned) > 3:
+                summary += f"; (+{len(cleaned) - 3} more)"
+            raise CliBlocked(
+                [f"corrected_payload is not a valid "
+                 f"{target.get('event_type')} payload: {summary}"])
+        ev = lib._append_unlocked(
+            "supersede", args.entity_id,
+            {"supersedes_event_id": args.supersedes_event_id,
+             "corrected_payload": corrected})
+        return {"events": [ev["event_id"]],
+                "entities": [args.entity_id],
+                "extra": {"entity": {"entity_id": args.entity_id},
+                          "supersedes_event_id":
+                              args.supersedes_event_id}}
+
+    return transact(lib, "repair supersede", body, gate="audit")
+
+
+def _norm_path(path):
+    return os.path.abspath(path) if path else None
+
+
+def cmd_recover_transitions(lib, args):
+    """B4 recover transitions: reconcile incomplete transition
+    states against the filesystem, without guessing.
+
+    Unpaired prepare (items covered by neither a commit nor a fail
+    for that dry-run): discard temp work, delete a
+    published-but-uncommitted archive at the final path ONLY if no
+    transition_commit references it, then append transition_fail
+    (recovery). A prepare that names a protected path as its temp
+    or final archive -- any prepare item's source_path, any commit
+    item's original_path, or any cataloged path_or_root -- is
+    refused as a BLOCKED_REQUIRES_OPERATOR conflict: nothing is
+    deleted for that prepare and no fail is appended, so the
+    conflict is reported on every run until the operator corrects
+    the prepare payload (B3 supersede). Recovery never deletes a
+    path the journal names as a source.
+
+    Commit without transition_source_removed (matched per item by
+    archive_path, since the source_removed payload carries no
+    dry_run_id): verify EVERY pending source before deleting
+    anything. File sources verify against the commit item's
+    source_sha256. Archive sources (from_tier Warm/Cold) verify
+    the source archive named by the matching prepare item against
+    that item's source_sha256, and are deleted only when every
+    sharer of the bundle is in this commit; a changed,
+    unverifiable, or still-shared source archive is a conflict.
+    A commit item whose original_path equals the destination
+    archive_path is likewise refused. All sources match or are
+    already absent: complete the removal and append
+    transition_source_removed -- never while a named source still
+    exists. Any bad verdict deletes nothing for that commit,
+    appends audit_suspect (changed file source only; an archive
+    whose bytes changed does not impeach the already-committed
+    destination archive) plus transition_fail (recovery) once,
+    and surfaces a conflict. Re-runs are idempotent: covered
+    items are skipped, an already-flagged conflict appends
+    nothing new, and a source the operator restored completes on
+    the next run."""
+    def body(lib, state):
+        events = _journal_events(lib)
+        prepares = [ev for ev in events
+                    if ev.get("event_type") == "transition_prepare"]
+        commits = [ev for ev in events
+                   if ev.get("event_type") == "transition_commit"]
+        committed_archives = {
+            _norm_path((ev.get("payload") or {}).get("archive_path"))
+            for ev in commits}
+        prepare_by_drid = {}
+        protected = set()
+        for ev in prepares:
+            pay = ev.get("payload") or {}
+            prepare_by_drid[pay.get("dry_run_id")] = pay
+            for it in pay.get("items", []):
+                protected.add(_norm_path(it.get("source_path")))
+        commit_items, fail_items = set(), set()
+        removed_by_archive = {}
+        for ev in events:
+            pay = ev.get("payload") or {}
+            if ev.get("event_type") == "transition_commit":
+                for it in pay.get("items", []):
+                    commit_items.add((pay.get("dry_run_id"),
+                                      it["entity_id"]))
+                    protected.add(_norm_path(it.get("original_path")))
+            elif ev.get("event_type") == "transition_fail":
+                for it in pay.get("items", []):
+                    fail_items.add((pay.get("dry_run_id"),
+                                    it["entity_id"]))
+            elif ev.get("event_type") == "transition_source_removed":
+                removed_by_archive.setdefault(
+                    pay.get("archive_path"), set()).update(
+                    it["entity_id"] for it in pay.get("items", []))
+        for rec in state["records"].values():
+            protected.add(_norm_path(rec.get("path_or_root")))
+        protected.discard(None)
+        appended, recovered, conflicts, risks = [], [], [], []
+        flagged_now = set()
+        covered_now = set()   # (dry_run_id, entity_id) failed now
+        removed_now = set()   # (archive_path, entity_id) removed now
+
+        for ev in prepares:
+            pay = ev.get("payload") or {}
+            drid = pay.get("dry_run_id")
+            pending = [it for it in pay.get("items", [])
+                       if (drid, it["entity_id"]) not in commit_items
+                       and (drid, it["entity_id"]) not in fail_items
+                       and (drid, it["entity_id"]) not in covered_now]
+            if not pending:
+                continue
+            named = [p for p in (pay.get("temp_archive_path"),
+                                 pay.get("final_archive_path")) if p]
+            guarded = [p for p in named
+                       if _norm_path(p) in protected
+                       and os.path.exists(p)]
+            if guarded:
+                for it in pending:
+                    conflicts.append({
+                        "entity_id": it["entity_id"],
+                        "dry_run_id": drid,
+                        "reason": (
+                            "prepare names protected path "
+                            + ", ".join(guarded)
+                            + " as temp/final archive; refusing "
+                              "to delete a journal-named source, "
+                              "nothing was deleted for this "
+                              "prepare (correct the prepare "
+                              "payload via repair supersede)"),
+                        "classification":
+                            "BLOCKED_REQUIRES_OPERATOR"})
+                continue
+            deleted_any = False
+            for path in named:
+                if not os.path.exists(path):
+                    continue
+                if _norm_path(path) in committed_archives:
+                    risks.append(
+                        f"kept archive {path}: a transition_commit "
+                        "references it, so it is not an orphan")
+                    continue
+                os.remove(path)
+                _fsync_parent(path)
+                deleted_any = True
+            if deleted_any:
+                FP.hit("recover.during_orphan_archive_delete")
+            ev2 = lib._append_unlocked(
+                "transition_fail", _transition_envelope(pending),
+                {"dry_run_id": drid, "phase": "recovery",
+                 "reason": "prepare without commit",
+                 "items": [{"entity_id": it["entity_id"],
+                            "phase": "recovery",
+                            "reason": "prepare without commit"}
+                           for it in pending]})
+            appended.append(ev2["event_id"])
+            for it in pending:
+                covered_now.add((drid, it["entity_id"]))
+                recovered.append({
+                    "entity_id": it["entity_id"],
+                    "intermediate_state": "prepare_without_commit",
+                    "classification": "RECOVERABLE_AUTOMATICALLY"})
+
+        for index, ev in enumerate(events):
+            if ev.get("event_type") != "transition_commit":
+                continue
+            pay = ev.get("payload") or {}
+            drid = pay.get("dry_run_id")
+            archive = pay.get("archive_path")
+            removed_eids = removed_by_archive.get(archive, set())
+            pending = [it for it in pay.get("items", [])
+                       if it["entity_id"] not in removed_eids
+                       and (archive, it["entity_id"])
+                       not in removed_now]
+            if not pending:
+                continue
+            commit_ids = {it["entity_id"]
+                          for it in pay.get("items", [])}
+            prep_items = {
+                it["entity_id"]: it
+                for it in (prepare_by_drid.get(drid) or {}).get(
+                    "items", [])}
+            # Verdicts: (item, status, observed, delete_path).
+            # status: match | absent | changed | unverifiable |
+            # protected | shared. Only match deletes, and only
+            # when no verdict in this commit is bad.
+            verdicts = []
+            for it in pending:
+                if _norm_path(it["original_path"]) == \
+                        _norm_path(archive):
+                    verdicts.append((it, "protected", None, None))
+                    continue
+                if pay.get("from_tier") in ("Warm", "Cold"):
+                    pit = prep_items.get(it["entity_id"])
+                    if pit is None:
+                        verdicts.append(
+                            (it, "unverifiable", None, None))
+                        continue
+                    src_archive = pit["source_path"]
+                    expected = pit.get("source_sha256")
+                    if _norm_path(src_archive) == \
+                            _norm_path(archive):
+                        verdicts.append(
+                            (it, "protected", None, None))
+                    elif not os.path.exists(src_archive):
+                        verdicts.append((it, "absent", None, None))
+                    elif expected is None:
+                        verdicts.append(
+                            (it, "unverifiable", None, None))
+                    else:
+                        observed = sha256_file(src_archive)
+                        if observed != expected:
+                            verdicts.append(
+                                (it, "changed_archive", observed,
+                                 None))
+                        else:
+                            sharers = {
+                                eid for eid, rec
+                                in state["records"].items()
+                                if rec.get("archive_path")
+                                == src_archive
+                                and not rec.get("deleted")}
+                            if sharers - commit_ids:
+                                verdicts.append(
+                                    (it, "shared", observed, None))
+                            else:
+                                verdicts.append(
+                                    (it, "match", observed,
+                                     src_archive))
+                    continue
+                src = it["original_path"]
+                expected = it.get("source_sha256")
+                if not os.path.exists(src):
+                    verdicts.append((it, "absent", None, None))
+                elif expected is None:
+                    verdicts.append((it, "unverifiable", None, None))
+                else:
+                    observed = sha256_file(src)
+                    verdicts.append((
+                        it, "match" if observed == expected
+                        else "changed", observed,
+                        src if observed == expected else None))
+            bad = [v for v in verdicts
+                   if v[1] in ("changed", "changed_archive",
+                               "unverifiable", "protected",
+                               "shared")]
+            if bad:
+                for it, status, observed, _del in bad:
+                    if status == "changed":
+                        already = (it["entity_id"], observed) \
+                            in flagged_now or any(
+                                later.get("event_type")
+                                == "audit_suspect"
+                                and later.get("entity_id")
+                                == it["entity_id"]
+                                and (later.get("payload") or {}).get(
+                                    "observed_sha256") == observed
+                                for later in events[index + 1:])
+                        if not already:
+                            ev2 = lib._append_unlocked(
+                                "audit_suspect", it["entity_id"],
+                                {"reason": "checksum_mismatch",
+                                 "observed_sha256": observed,
+                                 "report_path": None})
+                            appended.append(ev2["event_id"])
+                            flagged_now.add((it["entity_id"], observed))
+                        reason = ("committed source changed after "
+                                  "the transition commit; not "
+                                  "deleted")
+                    elif status == "changed_archive":
+                        reason = ("source archive changed after "
+                                  "the transition prepare; not "
+                                  "deleted and no source_removed "
+                                  "appended")
+                    elif status == "shared":
+                        reason = ("source archive is still shared "
+                                  "by entities outside this "
+                                  "commit; not deleted and no "
+                                  "source_removed appended")
+                    elif status == "protected":
+                        reason = ("commit names the destination "
+                                  "archive as its own source; "
+                                  "refusing to delete it")
+                    else:
+                        reason = ("source removal cannot be "
+                                  "verified (no recorded source "
+                                  "checksum or no matching "
+                                  "prepare); the source was not "
+                                  "deleted")
+                    conflicts.append({
+                        "entity_id": it["entity_id"],
+                        "dry_run_id": drid, "reason": reason,
+                        "classification":
+                            "BLOCKED_REQUIRES_OPERATOR"})
+                fail_exists = any(
+                    later.get("event_type") == "transition_fail"
+                    and (later.get("payload") or {}).get(
+                        "dry_run_id") == drid
+                    and (later.get("payload") or {}).get(
+                        "phase") == "recovery"
+                    for later in events[index + 1:])
+                if not fail_exists:
+                    ev2 = lib._append_unlocked(
+                        "transition_fail",
+                        _transition_envelope(pending),
+                        {"dry_run_id": drid, "phase": "recovery",
+                         "reason": "committed source changed or "
+                                   "unverifiable after crash",
+                         "items": [{"entity_id": it["entity_id"],
+                                    "phase": "recovery",
+                                    "reason": "source changed or "
+                                              "unverifiable"}
+                                   for it in pending]})
+                    appended.append(ev2["event_id"])
+                continue
+            removed_paths = []
+            for it, status, _observed, delete_path in verdicts:
+                if status == "match" and delete_path \
+                        and delete_path not in removed_paths:
+                    os.remove(delete_path)
+                    _fsync_parent(delete_path)
+                    removed_paths.append(delete_path)
+            ev2 = lib._append_unlocked(
+                "transition_source_removed",
+                _transition_envelope(pending),
+                {"archive_path": archive,
+                 "removed_paths": removed_paths,
+                 "items": [{"entity_id": it["entity_id"],
+                            "original_path": it["original_path"]}
+                           for it in pending]})
+            appended.append(ev2["event_id"])
+            for it in pending:
+                removed_now.add((archive, it["entity_id"]))
+                recovered.append({
+                    "entity_id": it["entity_id"],
+                    "intermediate_state":
+                        "commit_without_source_removed",
+                    "classification": "RECOVERABLE_AUTOMATICALLY"})
+
+        if conflicts:
+            risks.append(
+                f"{len(conflicts)} transition conflicts require an "
+                "operator decision; nothing was deleted for them")
+        return {"result": "partial" if conflicts else "completed",
+                "events": appended,
+                "entities": [r["entity_id"] for r in recovered],
+                "risks": risks,
+                "next_action": "doctor" if conflicts else None,
+                "extra": {"recovered": recovered,
+                          "conflicts": conflicts}}
+
+    return transact(lib, "recover transitions", body, gate="audit")
+
+
+def cmd_project_reproject(lib, args):
+    """B5 project reproject: mass projection reconciliation (D13),
+    separate from rebuild -- this command appends nothing and does
+    not rebuild the catalog; the catalog stays authoritative and
+    card lag is healed from it. For each project whose shard card
+    lags the catalog, exclusion protection is re-verified before
+    the card is rewritten atomically inside the shard. The
+    re-verification is owed whenever the root is inside a Git
+    work tree NOW (.git present or git rev-parse succeeds), even
+    if the record says git_protected: false -- a root registered
+    as non-Git can become a Git repo afterwards, and the recorded
+    flag must not waive the check. Per-project failure is
+    projection debt and never fails the command."""
+    require_capability("project_index")
+    require_active(lib, "project reproject")
+    with lib.lock():
+        state = lib.replay()
+        if state["incomplete"]:
+            return envelope(
+                "blocked", "project reproject",
+                risks=["catalog incomplete_unsupported_schema at "
+                       f"journal line {state['unsupported_at']}; "
+                       "mutation blocked"],
+                next_action="doctor")
+        projects = [eid for eid in sorted(state["records"])
+                    if state["records"][eid].get("kind") == "project"
+                    and state["records"][eid].get("path_or_root")]
+        refreshed, debt, up_to_date = [], [], []
+        for index, eid in enumerate(projects):
+            if index:
+                FP.hit("reproject.between_projects")
+            rec = state["records"][eid]
+            root = rec["path_or_root"]
+            derived = {k: rec.get(k) for k in (
+                "entity_id", "name", "git_protected",
+                "scan_permission", "stack", "features")}
+            shard = os.path.join(root, ".artifact-lorekeeper")
+            card_path = os.path.join(shard, "card.json")
+            current = None
+            try:
+                with open(card_path, "rb") as fh:
+                    current = json.loads(fh.read().decode("utf-8"))
+            except (OSError, ValueError):
+                current = None
+            if current == derived:
+                up_to_date.append(eid)
+                continue
+            if not os.path.isdir(root):
+                debt.append({"project": eid,
+                             "reason": "root_unavailable"})
+                continue
+            if os.path.islink(shard):
+                debt.append({"project": eid,
+                             "reason": "shard_is_symlink"})
+                continue
+            if rec.get("git_protected") or _is_git_project(root):
+                try:
+                    verify = _git(root, "check-ignore", "-q",
+                                  ".artifact-lorekeeper/card.json")
+                    protected = verify.returncode == 0
+                except OSError:
+                    protected = False
+                if not protected:
+                    debt.append({
+                        "project": eid,
+                        "reason": "protection_unverifiable"})
+                    continue
+            try:
+                os.makedirs(shard, exist_ok=True)
+                atomic_write(card_path,
+                             (dump_compact(derived) + "\n")
+                             .encode("utf-8"))
+                refreshed.append(eid)
+            except OSError as exc:
+                debt.append({"project": eid,
+                             "reason": f"os_error: {exc}"})
+        risks = [f"projection_debt: project {d['project']}: "
+                 f"{d['reason']} (card refresh is best-effort; "
+                 "the catalog is authoritative)" for d in debt]
+        return envelope("completed", "project reproject",
+                        entities=refreshed, risks=risks,
+                        **{"refreshed": refreshed,
+                           "projection_debt": debt,
+                           "up_to_date": up_to_date})
+
+
+# ---------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------
 
 def build_parser():
     p = argparse.ArgumentParser(
         prog=CLI_NAME,
-        description="Artifact Lorekeeper v2 CLI (Release A core). "
+        description="Artifact Lorekeeper v2 CLI (Release A+B). "
                     "Every command prints one JSON envelope.")
     p.add_argument("--home", default=None,
                    help="library home (default: "
@@ -1584,6 +2544,33 @@ def build_parser():
     sp2.add_argument("--paths", default=None,
                      help="comma-separated inspected paths")
     sp2.add_argument("--files-checked", type=int, required=True)
+    psub.add_parser("reproject")
+
+    sub.add_parser("audit")
+
+    sp = sub.add_parser("suspect")
+    ssub = sp.add_subparsers(dest="suspect_command", required=True)
+    sp2 = ssub.add_parser("clear")
+    sp2.add_argument("entity_id")
+    sp2.add_argument("--resolution-reason", default=None)
+    sp2.add_argument("--approved-by", default=None)
+    sp2.add_argument("--expected-sha256", default=None)
+    sp2.add_argument("--accept-new-baseline", action="store_true",
+                     help="explicitly bless verified bytes that "
+                          "differ from the pre-suspect baseline")
+
+    sp = sub.add_parser("repair")
+    rsub = sp.add_subparsers(dest="repair_command", required=True)
+    sp2 = rsub.add_parser("supersede")
+    sp2.add_argument("entity_id")
+    sp2.add_argument("--supersedes-event-id", default=None)
+    sp2.add_argument("--corrected-payload", default=None,
+                     help="JSON object: the complete replacement "
+                          "payload")
+
+    sp = sub.add_parser("recover")
+    rcsub = sp.add_subparsers(dest="recover_command", required=True)
+    rcsub.add_parser("transitions")
 
     sp = sub.add_parser("search")
     sp.add_argument("query", nargs="?", default="")
@@ -1640,6 +2627,16 @@ def dispatch(lib, args):
             return cmd_project_feature_upsert(lib, args)
         if sub == "close":
             return cmd_project_close(lib, args)
+        if sub == "reproject":
+            return cmd_project_reproject(lib, args)
+    if cmd == "audit":
+        return cmd_audit(lib, args)
+    if cmd == "suspect":
+        return cmd_suspect_clear(lib, args)
+    if cmd == "repair":
+        return cmd_repair_supersede(lib, args)
+    if cmd == "recover":
+        return cmd_recover_transitions(lib, args)
     if cmd == "search":
         return cmd_search(lib, args)
     if cmd == "rebuild":
