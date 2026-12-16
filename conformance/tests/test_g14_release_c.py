@@ -213,14 +213,17 @@ class TestDryRunCreate(ReleaseCCase):
             os.path.join(self.home, "dry-runs")) and
             os.listdir(os.path.join(self.home, "dry-runs")))
 
-    def test_delete_action_has_no_surface(self):
+    def test_delete_action_surface_gated_by_policy(self):
+        # Release D: delete has a surface, but creation is
+        # blocked named while deletion_enabled is false in the
+        # ACTIVE policy (pk-000415 row D3).
         self.register("a.txt", b"alpha", ART1)
-        proc = subprocess.run(
-            [sys.executable, LAUNCHER, "--home", self.home,
-             "dry-run", "create", "--action", "delete", ART1],
-            capture_output=True, text=True)
-        self.assertNotEqual(proc.returncode, 0)
-        self.assertIn("invalid choice", proc.stderr)
+        rc, env = self.run_cli("dry-run", "create", "--action",
+                               "delete", ART1)
+        self.assertEqual(rc, 2)
+        self.assertEqual(env["result"], "blocked")
+        self.assertTrue(any("deletion_enabled" in r
+                            for r in env["risks"]), env)
 
 
 class TestExecute(ReleaseCCase):
@@ -401,6 +404,9 @@ class TestExecute(ReleaseCCase):
         self.assertEqual(len(prepares), 1)  # only the planted one
 
     def test_frozen_dry_run_refused_unconsumed(self):
+        # Release D: Frozen executes only when the frozen_remote
+        # preconditions hold; with the default policy the
+        # planted Frozen dry-run is refused before consumption.
         self.register("a.txt", b"alpha", ART1)
         dr, _env = self.dry_run("warm", ART1)
         doc = self.dry_run_doc(dr)
@@ -411,6 +417,8 @@ class TestExecute(ReleaseCCase):
         rc, env = self.execute(dr)
         self.assertEqual(rc, 2)
         self.assertEqual(env["result"], "blocked")
+        self.assertTrue(any("frozen_remote" in r
+                            for r in env["risks"]), env)
         self.assertFalse(self.dry_run_doc(dr)["consumed"])
 
     def test_capability_gates(self):
@@ -418,8 +426,9 @@ class TestExecute(ReleaseCCase):
         caps = env["capabilities"]
         self.assertTrue(caps["warm_transition"])
         self.assertTrue(caps["cold_transition"])
-        self.assertFalse(caps["frozen_transition"])
-        self.assertFalse(caps["deletion"])
+        # Release D completed the D6 ladder.
+        self.assertTrue(caps["frozen_transition"])
+        self.assertTrue(caps["deletion"])
         proc = subprocess.run(
             [sys.executable, LAUNCHER, "--home", self.home,
              "execute-deletion", "--dry-run", "DR-x"],
