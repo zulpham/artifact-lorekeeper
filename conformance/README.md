@@ -100,6 +100,11 @@ conformance/
                           (D1-D4): remote upload/verify,
                           backup snapshot debt, shared-archive
                           repackage, tombstones, crash fixtures
+    test_g16_intake_checkpoint.py
+                          G16 deferred rows A21-A23: intake
+                          survey, intake wave with floor and
+                          backlog precedence, checkpoint write
+                          and hardened replay consumption
 ```
 
 ## Running
