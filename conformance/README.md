@@ -105,6 +105,13 @@ conformance/
                           survey, intake wave with floor and
                           backlog precedence, checkpoint write
                           and hardened replay consumption
+    test_g17_s3_remote.py G17 S3-compatible Frozen remote:
+                          SigV4 stdlib signing verified
+                          server-side by a fake S3 fixture,
+                          conditional PUT collision refusal,
+                          read-back checksum verification,
+                          credential preconditions, deletion
+                          absence proof via HEAD
 ```
 
 ## Running
