@@ -266,9 +266,13 @@ class TestFrozen(ReleaseDCase):
             ({"enabled": True, "target": self.remote,
               "supports_checksum_verify": False},
              "supports_checksum_verify"),
+            # S3 targets are implemented since the
+            # S3-compatible remote workstream; with no
+            # credentials in the environment the refusal
+            # names the missing credential variables.
             ({"enabled": True, "target": "s3://bucket/prefix",
               "supports_checksum_verify": True},
-             "unsupported"),
+             "AWS_ACCESS_KEY_ID"),
             ({"enabled": True, "target": "relative/path",
               "supports_checksum_verify": True},
              "absolute"),
@@ -281,7 +285,15 @@ class TestFrozen(ReleaseDCase):
                 self.cold(ART1)
                 rc, env = self.run_cli(
                     "dry-run", "create", "--action", "frozen",
-                    ART1)
+                    ART1,
+                    env_extra={
+                        "AWS_ACCESS_KEY_ID": "",
+                        "AWS_SECRET_ACCESS_KEY": "",
+                        "AWS_SESSION_TOKEN": "",
+                        "ARTIFACT_LOREKEEPER_S3_ENDPOINT": "",
+                        "ARTIFACT_LOREKEEPER_S3_REGION": "",
+                        "AWS_REGION": "",
+                        "AWS_DEFAULT_REGION": ""})
                 self.assertEqual(rc, 2)
                 self.assertEqual(env["result"], "blocked")
                 self.assertTrue(
