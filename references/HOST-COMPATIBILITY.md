@@ -1,13 +1,12 @@
 # Host Compatibility
 
-`SKILL.md` is Artifact Lorekeeper's sole normative specification. Host-specific files only help runtimes discover it. They cannot modify authorization, safety gates, schemas, or success criteria.
+The core `SKILL.md` plus the `references/*.md` it routes to are Artifact Lorekeeper's normative specification: load the core first, then route. Host-specific files only help runtimes discover the core. They cannot modify authorization, safety gates, schemas, or success criteria.
 
 ## Authority order
 
-1. `SKILL.md`
+1. Core `SKILL.md` plus the routed `references/*.md` for the task
 2. Native host-discovery files
-3. `references/` documentation
-4. `README.md`
+3. `README.md`
 
 ## Compatibility matrix
 
@@ -31,7 +30,7 @@ Discovery does not prove execution support. A host must report `blocked` wheneve
 ## Manual-loading instruction
 
 ```text
-Read the attached SKILL.md in full before acting. Treat it as the sole normative Artifact Lorekeeper specification. Apply its triggers to this request. Do not invent unavailable tools or simulate filesystem, lock, checksum, archive, Git, journal, or remote-verification success.
+Read the attached core SKILL.md in full before acting, then load the references/*.md it routes to for the task. Treat the core plus its routed references as the normative Artifact Lorekeeper specification; if the core or a required reference cannot be read in full, report blocked. Apply its triggers to this request. Do not invent unavailable tools or simulate filesystem, lock, checksum, archive, Git, journal, or remote-verification success.
 ```
 
 ## Conformance
