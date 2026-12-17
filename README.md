@@ -126,6 +126,7 @@ artifact-lorekeeper/
 │   └── ui_metadata.yaml
 │
 ├── scripts/
+│   ├── artifact-lorekeeper      (the deterministic CLI, sole writer after cutover)
 │   └── conformance_suite.py
 │
 ├── conformance/
@@ -134,18 +135,24 @@ artifact-lorekeeper/
 ├── ORIGIN-SCHEMA-SYNC.md
 │
 └── references/
+    ├── setup-policy.md
+    ├── journal-contract.md
+    ├── cataloging-sweep.md
+    ├── projects-search.md
+    ├── intake.md
+    ├── lifecycle.md
+    ├── audit-repair.md
     ├── CONFORMANCE.md
     └── HOST-COMPATIBILITY.md
 ```
 
 ### Authority order
 
-1. `SKILL.md` is normative.
+1. `SKILL.md` (the compact core) plus the one-level `references/*.md` it routes to are normative.
 2. Native host-discovery files only point to `SKILL.md`.
-3. Files under `references/` are explanatory.
-4. `README.md` is introductory.
+3. `README.md` is introductory.
 
-No discovery file or host integration may override `SKILL.md`.
+No discovery file or host integration may override `SKILL.md` or its references.
 
 ---
 
@@ -159,7 +166,7 @@ npx skills add zulpham/artifact-lorekeeper
 
 Listing: [skills.sh/zulpham/artifact-lorekeeper](https://www.skills.sh/zulpham/artifact-lorekeeper)
 
-Keep the package intact. Host-specific discovery varies, but every installation must retain the complete `SKILL.md`.
+Keep the package intact. Host-specific discovery varies, but every installation must retain the complete `SKILL.md` core and its `references/`.
 
 ### Generic workspace installation
 
@@ -201,7 +208,7 @@ Artifact Lorekeeper provides native or delegated discovery files for selected ag
 | Kiro | `.kiro/steering/artifact-lorekeeper.md`, `AGENTS.md` |
 | Hermes Agent | `.hermes.md`, `AGENTS.md` |
 | Gemini-oriented coding agents | `GEMINI.md` |
-| Other chat and agent hosts | Attach or import the complete `SKILL.md` manually |
+| Other chat and agent hosts | Attach or import the complete `SKILL.md` core and its `references/` manually |
 
 See [`references/HOST-COMPATIBILITY.md`](references/HOST-COMPATIBILITY.md) for capability requirements, installation patterns, and the distinction between discovery compatibility and execution compatibility.
 
@@ -259,7 +266,7 @@ Recorded 2026-12-05. Every number below states what was actually measured, under
 
 ### The published artifact
 
-- **Packaged conformance runner:** `python3 scripts/conformance_suite.py` → **40 checks, 0 findings** (exit code 0), reproduced identically on three separate runs. Anyone can re-run this against the shipped files.
+- **Packaged conformance runner:** `python3 scripts/conformance_suite.py` → **40 checks, 0 findings** at that date (exit code 0), reproduced identically on three separate runs. The runner has since grown with the CLI surface; re-running it today reports **49 checks, 0 findings**. Anyone can re-run this against the shipped files.
 - **Modular conformance suite:** a separate, larger test suite (JSON schemas, a dependency-free validator, a reference implementation, and five test modules) passes **48 of 48 tests**: 17 schema validation, 12 replay determinism, 5 concurrency, 7 crash injection, 7 shared-archive properties. Scope, stated plainly: these 48 tests exercise a reference implementation built to the specification; they are not a test of this repository's files byte for byte.
 
 ### The retrieval method, on a large real corpus
@@ -360,7 +367,7 @@ A browser-only or sandboxed agent may review policies, inspect uploaded records,
 
 The skill specification and portable conformance runner are production-oriented, but unattended destructive deployment should require a reference implementation that also passes:
 
-- schema tests for all 26 event types;
+- schema tests for all 27 generation-2 event types;
 - golden journal replay fixtures;
 - concurrent append and lock-reclamation tests;
 - atomic dry-run consumption tests;
@@ -376,7 +383,7 @@ The skill specification and portable conformance runner are production-oriented,
 
 Changes should preserve one-source-of-truth discipline:
 
-1. Update `SKILL.md` for normative behavior.
+1. Update `SKILL.md` or the routed `references/*.md` for normative behavior.
 2. Do not copy normative rules into host-discovery files.
 3. Update schemas, fixtures, and references as required.
 4. Run the conformance suite.
