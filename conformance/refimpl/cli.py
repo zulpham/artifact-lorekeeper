@@ -19,7 +19,9 @@ repair (rows B1-B5: ``audit``, ``suspect clear``, ``repair
 supersede``, ``recover transitions``, ``project reproject``),
 Release C lifecycle Warm/Cold (rows C1-C7: ``dry-run create``,
 ``execute``, ``reheat``), and Release D Frozen/deletion (rows
-D1-D4). The formerly deferred rows A21 intake survey, A22 intake
+D1-D4), plus the S3-compatible network Frozen remote target
+(SigV4, standard library only; credentials from the environment
+only, never from policy or journal). The formerly deferred rows A21 intake survey, A22 intake
 wave, and A23 checkpoint write are implemented below; checkpoint
 replay consumption is hardened in ``refimpl.core`` and falls
 closed to full replay on any doubt. A6 writer migrate arrived
@@ -71,7 +73,7 @@ from schemas import registry as R
 from schemas import validate as V
 
 CLI_NAME = "artifact-lorekeeper"
-CLI_VERSION = "2.1.0"
+CLI_VERSION = "2.2.0"
 
 # D11 capability table for this release stage (D6): Release A, B
 # (audit/repair), C (warm/cold lifecycle) and D (frozen/deletion)
@@ -984,6 +986,66 @@ def cmd_doctor(lib, args):
           safe_operations=["status", "doctor", "search",
                            "backup complete"],
           recovery="backup complete" if debt else None)
+
+    # frozen_remote configuration sanity, local evidence
+    # only: doctor never phones home, so an S3 target is
+    # checked for grammar, endpoint/region configuration,
+    # and credential PRESENCE (names only, never values),
+    # not reachability.
+    try:
+        remote_cfg = lib.policy().get("frozen_remote")
+    except (OSError, ValueError):
+        remote_cfg = None
+    if not isinstance(remote_cfg, dict) \
+            or remote_cfg.get("enabled") is not True:
+        check("frozen_remote", "ok",
+              "frozen_remote not enabled in policy; no "
+              "remote destination configured")
+    else:
+        try:
+            desc = _frozen_remote_target(
+                lib, require_credentials=False)
+        except CliBlocked as exc:
+            check("frozen_remote", "violation",
+                  "frozen_remote enabled but misconfigured: "
+                  + "; ".join(exc.risks),
+                  classification="BLOCKED_REQUIRES_OPERATOR",
+                  safe_operations=["status", "doctor",
+                                   "search"],
+                  recovery="fix frozen_remote policy or "
+                           "S3 environment configuration")
+        else:
+            if desc["kind"] == "s3" \
+                    and _s3_credentials() is None:
+                check("frozen_remote", "violation",
+                      "frozen_remote S3 target configured "
+                      f"(s3://{desc['bucket']}/"
+                      f"{desc['prefix']}) but "
+                      "AWS_ACCESS_KEY_ID / "
+                      "AWS_SECRET_ACCESS_KEY are not in the "
+                      "environment; Frozen work will refuse "
+                      "before consumption (doctor made no "
+                      "network call)",
+                      classification=
+                      "BLOCKED_REQUIRES_OPERATOR",
+                      safe_operations=["status", "doctor",
+                                       "search"],
+                      recovery="set S3 credentials in the "
+                               "environment")
+            elif desc["kind"] == "s3":
+                check("frozen_remote", "ok",
+                      "frozen_remote S3 target configured "
+                      f"(s3://{desc['bucket']}/"
+                      f"{desc['prefix']}, endpoint "
+                      f"{desc['endpoint']}, region "
+                      f"{desc['region']}); credentials "
+                      "present in environment; doctor made "
+                      "no network call and reachability is "
+                      "not verified here")
+            else:
+                check("frozen_remote", "ok",
+                      "frozen_remote local-directory target "
+                      f"configured ({desc['dir']})")
 
     journal_events = _journal_events(lib)
     pending_del = _pending_deletions(lib, journal_events,
@@ -2573,12 +2635,15 @@ def cmd_recover_transitions(lib, args):
             if _inside(final_named,
                        os.path.join(lib.home, "frozen")):
                 try:
-                    target_dir = _frozen_remote_target(lib)
+                    desc = _frozen_remote_target(
+                        lib, require_credentials=False)
                 except CliBlocked:
-                    target_dir = None
-                if target_dir:
+                    desc = None
+                if desc is not None \
+                        and desc["kind"] == "local":
                     remote_object = os.path.join(
-                        target_dir, os.path.basename(final_named))
+                        desc["dir"],
+                        os.path.basename(final_named))
                     if os.path.exists(remote_object):
                         risks.append(
                             "orphan remote object from an "
@@ -2586,6 +2651,33 @@ def cmd_recover_transitions(lib, args):
                             + remote_object
                             + "; recovery does not delete "
                               "remote bytes it cannot journal")
+                elif desc is not None:
+                    key = (desc["prefix"] + "/"
+                           + os.path.basename(final_named)
+                           if desc["prefix"] else
+                           os.path.basename(final_named))
+                    uri = f"s3://{desc['bucket']}/{key}"
+                    present = None
+                    if _s3_credentials() is not None:
+                        try:
+                            present = _s3_head(desc, key)
+                        except ValueError:
+                            present = None
+                    if present:
+                        risks.append(
+                            "orphan remote object from an "
+                            "unpaired Frozen prepare: " + uri
+                            + "; recovery does not delete "
+                              "remote bytes it cannot journal")
+                    elif present is None:
+                        risks.append(
+                            "possible orphan remote object "
+                            "from an unpaired Frozen prepare "
+                            "at " + uri + " (absence could "
+                            "not be verified: no credentials "
+                            "or the remote check failed); "
+                            "recovery does not delete remote "
+                            "bytes it cannot journal")
 
         for index, ev in enumerate(events):
             if ev.get("event_type") != "transition_commit":
@@ -3126,16 +3218,33 @@ def _evaluate_candidate(lib, state, entity_id, target_tier, group_ids):
 
 # ---------------- Release D: deletion candidates, frozen remote --
 #
-# Remote target semantics (Release D reading, for Libero to
-# judge): policy frozen_remote.target is undefined beyond the
-# field, so this CLI implements LOCAL-DIRECTORY targets only -- a
-# plain absolute path or a file:// URI naming an existing
-# directory outside the library home and managed zone. Any other
-# scheme (s3://, https://, ssh://, ...) is blocked named as
-# unsupported; no network protocol is invented. Upload is a copy
-# into that directory under a temp name, checksum-verified by
-# re-reading, then published by atomic link so an existing
-# remote object is never overwritten.
+# Remote target semantics: policy frozen_remote.target names
+# either a LOCAL DIRECTORY (plain absolute path or file:// URI
+# naming an existing directory outside the library home and
+# managed zone; upload under a temp name, checksum-verified by
+# re-reading, published by atomic link) or an S3-COMPATIBLE
+# network target s3://<bucket>/<prefix...> (gaffer decision
+# 2026-12-17: S3-compatible only, SigV4 implemented with the
+# standard library; no other network protocol is invented and
+# any other scheme is blocked named as unsupported). S3
+# credentials come ONLY from the environment
+# (AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / optional
+# AWS_SESSION_TOKEN); they are never read from policy, never
+# journaled, and never appear in envelopes, reports, or error
+# messages. The endpoint comes from
+# ARTIFACT_LOREKEEPER_S3_ENDPOINT (default the AWS endpoint for
+# the region; custom endpoints -- R2, B2, MinIO, Tigris -- use
+# path-style addressing, the default AWS endpoint uses
+# virtual-hosted-style). Region comes from
+# ARTIFACT_LOREKEEPER_S3_REGION, else AWS_REGION, else
+# AWS_DEFAULT_REGION, else us-east-1 (the AWS default; with a
+# custom endpoint the region only scopes the signature, and
+# operators whose provider wants another scope -- R2 "auto",
+# for example -- set it explicitly). A plain http:// endpoint
+# is refused unless loopback: credentials and archive bytes do
+# not travel in plaintext. An existing remote object is never
+# overwritten on either target kind, and the CLI never deletes
+# remote objects.
 
 def _remote_object_path(uri):
     """Local path named by a remote_uri, or None when the URI
@@ -3149,6 +3258,610 @@ def _remote_object_path(uri):
         return None
     return unquote(parsed.path)
 
+
+
+# ---------------- S3-compatible Frozen remote ----------------
+#
+# Single attempt per request, bounded socket timeouts, no
+# silent retry: a failed upload is a named transition_fail and
+# the operator retries under a new dry-run (the approval was
+# consumed; that is stated, never hidden). The signed payload
+# hash is always the actual sha256 of the body (the empty-body
+# hash for GET/HEAD), never UNSIGNED-PAYLOAD. Redirects are
+# refused outright: a signed request is never re-sent to
+# another origin. Provider error bodies are untrusted input:
+# only allowlisted error codes are quoted, and credential
+# values are redacted from provider-influenced text. Error
+# messages name the bucket/key, HTTP status, and the provider
+# error code; they never carry credentials, signatures, or
+# signed URLs (auth travels in headers, not the URL). The
+# endpoint grammar is validated fail-closed in
+# _s3_descriptor, before consumption, and network-layer
+# exceptions (including http.client.HTTPException and
+# UnicodeError) are wrapped into named ValueErrors.
+
+_S3_TIMEOUT = 30        # seconds per socket operation, PUT/GET
+_S3_HEAD_TIMEOUT = 10   # absence proofs run under locks
+_S3_EMPTY_SHA256 = (
+    "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b"
+    "7852b855")
+
+
+class _S3HttpError(ValueError):
+    """An S3 HTTP failure with its status, for callers that
+    must distinguish 404/412 from other failures. The message
+    is credential-free by construction."""
+
+    def __init__(self, message, status):
+        super().__init__(message)
+        self.status = status
+
+
+def _s3_parse_target(target):
+    """Parse s3://<bucket>/<prefix...> fail-closed. Returns
+    (bucket, prefix) with prefix "" or slash-joined segments
+    without leading/trailing slash. Raises CliBlocked."""
+    rest = target[len("s3://"):]
+    if not rest or "?" in rest or "#" in rest or "\\" in rest:
+        raise CliBlocked(
+            [f"frozen_remote.target {target!r} is not a valid "
+             "s3://<bucket>/<prefix> target; query, fragment, "
+             "and backslash forms are refused"])
+    bucket, _sep, prefix = rest.partition("/")
+    import re
+    if not re.fullmatch(
+            r"[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]", bucket) \
+            or ".." in bucket or ".-" in bucket \
+            or "-." in bucket \
+            or re.fullmatch(r"\d+\.\d+\.\d+\.\d+", bucket):
+        raise CliBlocked(
+            [f"frozen_remote.target bucket {bucket!r} is not "
+             "a valid S3 bucket name (3-63 chars, lowercase "
+             "letters, digits, hyphens, dots; not IP-shaped)"])
+    prefix = prefix.strip("/")
+    if prefix:
+        segments = prefix.split("/")
+        if any(seg in ("", ".", "..") for seg in segments) \
+                or any(ord(ch) < 0x20 for ch in prefix):
+            raise CliBlocked(
+                [f"frozen_remote.target prefix {prefix!r} "
+                 "contains an empty, dot, or control-character "
+                 "segment; refused as ambiguous"])
+    return bucket, prefix
+
+
+def _s3_descriptor(bucket, prefix):
+    """Resolve endpoint + region from the environment
+    fail-closed. Returns the S3 target descriptor (without
+    credentials; those are read per request and never stored
+    in a descriptor that could be logged). Raises CliBlocked
+    naming the exact configuration fault."""
+    import re
+    region = (os.environ.get("ARTIFACT_LOREKEEPER_S3_REGION")
+              or os.environ.get("AWS_REGION")
+              or os.environ.get("AWS_DEFAULT_REGION")
+              or "us-east-1")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", region):
+        raise CliBlocked(
+            [f"S3 region {region!r} from the environment is "
+             "not a valid region token; Frozen transition "
+             "blocked"])
+    endpoint = os.environ.get(
+        "ARTIFACT_LOREKEEPER_S3_ENDPOINT") or None
+    if endpoint is None:
+        if "." in bucket:
+            raise CliBlocked(
+                [f"frozen_remote.target bucket {bucket!r} "
+                 "contains dots; virtual-hosted-style TLS on "
+                 "the default AWS endpoint cannot cover it. "
+                 "Set ARTIFACT_LOREKEEPER_S3_ENDPOINT to use "
+                 "path-style addressing, or rename the bucket"])
+        return {"kind": "s3", "bucket": bucket,
+                "prefix": prefix, "region": region,
+                "endpoint":
+                    f"https://s3.{region}.amazonaws.com",
+                "endpoint_explicit": False}
+    from urllib.parse import urlparse
+    # Endpoint grammar is validated here, once, fail-closed,
+    # so doctor, dry-run create, and the execute
+    # pre-consumption check all refuse the same malformed
+    # configuration BEFORE any approval is burned. urlparse
+    # alone is not validation: it accepts an empty host, a
+    # non-numeric or out-of-range port (raising only when
+    # .port is touched, which used to happen first inside a
+    # signed request, after consumption), and it silently
+    # strips some control characters. Every character is
+    # therefore checked on the raw string first.
+    def _endpoint_blocked(why):
+        raise CliBlocked(
+            [f"ARTIFACT_LOREKEEPER_S3_ENDPOINT {why}; "
+             "Frozen transition blocked before any "
+             "consumption"])
+    if any(ord(ch) <= 0x20 or ord(ch) == 0x7f
+           or ch == "\\" for ch in endpoint):
+        _endpoint_blocked(
+            "contains whitespace, a control character, or a "
+            "backslash; a plain https://host[:port][/path] "
+            "endpoint is required")
+    try:
+        parsed = urlparse(endpoint)
+        scheme_ok = parsed.scheme in ("https", "http")
+        plain = bool(parsed.netloc) and not parsed.username \
+            and not parsed.password and not parsed.query \
+            and not parsed.fragment
+        host = parsed.hostname or ""
+    except ValueError:
+        # urlparse itself raises on a malformed IPv6 literal
+        # or unsafe netloc characters.
+        _endpoint_blocked(
+            "is not a parseable https://host[:port][/path] "
+            "endpoint")
+    if not scheme_ok or not plain:
+        _endpoint_blocked(
+            "is not a plain https://host[:port][/path] "
+            "endpoint (no userinfo, query, or fragment)")
+    if not host:
+        _endpoint_blocked("has an empty host")
+    # Port: absent is fine; present must be decimal digits
+    # in range. parsed.port raises ValueError for a
+    # non-numeric or out-of-range port; an empty port after
+    # a trailing colon parses as absent, so the netloc
+    # shape is checked explicitly too.
+    netloc = parsed.netloc
+    if netloc.startswith("["):
+        closing = netloc.find("]")
+        if closing < 0:
+            _endpoint_blocked("has a malformed IPv6 host")
+        rest = netloc[closing + 1:]
+        if rest and not rest.startswith(":"):
+            _endpoint_blocked("has a malformed authority")
+        port_text = rest[1:] if rest else None
+    elif ":" in netloc:
+        _host_text, _sep, port_text = netloc.partition(":")
+        if ":" in port_text:
+            _endpoint_blocked(
+                "has a malformed authority (an IPv6 host "
+                "must be bracketed)")
+    else:
+        port_text = None
+    if port_text is not None:
+        if not port_text.isdigit():
+            _endpoint_blocked(
+                f"has a non-numeric port {port_text!r}")
+        try:
+            port = parsed.port
+        except ValueError:
+            _endpoint_blocked(
+                f"has an out-of-range port {port_text!r}")
+        if port is None or not 1 <= port <= 65535:
+            _endpoint_blocked(
+                f"has an out-of-range port {port_text!r}")
+    # Hostname: an IP literal, or DNS labels of letters,
+    # digits, and interior hyphens. Underscores, empty
+    # labels, percent-escapes, and zone identifiers are
+    # refused rather than guessed at.
+    import ipaddress
+    try:
+        ipaddress.ip_address(host)
+        host_ok = True
+    except ValueError:
+        labels = host.rstrip(".").split(".")
+        host_ok = bool(host.rstrip(".")) \
+            and len(host) <= 253 and "%" not in host \
+            and all(
+                re.fullmatch(
+                    r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}"
+                    r"[A-Za-z0-9])?", label)
+                for label in labels)
+    if not host_ok:
+        _endpoint_blocked(
+            f"host {host!r} is not a valid hostname or IP "
+            "literal")
+    if parsed.scheme == "http":
+        import ipaddress
+        host = parsed.hostname or ""
+        loopback = host == "localhost"
+        if not loopback:
+            try:
+                loopback = ipaddress.ip_address(
+                    host).is_loopback
+            except ValueError:
+                loopback = False
+        if not loopback:
+            raise CliBlocked(
+                ["ARTIFACT_LOREKEEPER_S3_ENDPOINT uses plain "
+                 "http:// to a non-loopback host; credentials "
+                 "and archive bytes do not travel in "
+                 "plaintext. Use https:// (loopback http is "
+                 "allowed for local test servers only)"])
+    return {"kind": "s3", "bucket": bucket, "prefix": prefix,
+            "region": region,
+            "endpoint": parsed.scheme + "://" + parsed.netloc
+            + parsed.path.rstrip("/"),
+            "endpoint_explicit": True}
+
+
+def _s3_credentials():
+    """(access_key_id, secret, session_token_or_None) from the
+    environment only, or None when either required value is
+    missing/empty. Never read from policy or journal."""
+    access = os.environ.get("AWS_ACCESS_KEY_ID") or None
+    secret = os.environ.get("AWS_SECRET_ACCESS_KEY") or None
+    token = os.environ.get("AWS_SESSION_TOKEN") or None
+    if not access or not secret:
+        return None
+    return access, secret, token
+
+
+def _require_s3_credentials():
+    if _s3_credentials() is None:
+        raise CliBlocked(
+            ["S3 frozen_remote target requires "
+             "AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY in "
+             "the environment; credentials are never read "
+             "from policy or journal, and this refusal happens "
+             "before consumption so no approval is burned"])
+
+
+def _s3_url(desc, key):
+    """(url, host_header, canonical_uri) for one object.
+    Custom endpoints use path-style addressing
+    ({endpoint}/{bucket}/{key}, the form R2/B2/MinIO/Tigris
+    expect); the default AWS endpoint uses
+    virtual-hosted-style ({bucket}.s3.{region}.amazonaws.com).
+    """
+    from urllib.parse import quote, urlparse
+    if desc["endpoint_explicit"]:
+        parsed = urlparse(desc["endpoint"])
+        host = parsed.netloc
+        path = (parsed.path + "/" + desc["bucket"]
+                + "/" + key)
+        scheme = parsed.scheme
+    else:
+        host = (f"{desc['bucket']}.s3.{desc['region']}"
+                ".amazonaws.com")
+        path = "/" + key
+        scheme = "https"
+    canonical_uri = "/".join(
+        quote(seg, safe="-_.~") for seg in path.split("/"))
+    return scheme + "://" + host + canonical_uri, host, \
+        canonical_uri
+
+
+def _sigv4_headers(desc, method, host, canonical_uri,
+                   payload_sha, extra_headers, creds, now=None):
+    """AWS Signature Version 4 headers for one S3 request,
+    standard library only. Signed headers: host,
+    x-amz-content-sha256, x-amz-date, plus the session token
+    and any caller extra headers (If-None-Match). The return
+    value carries the Authorization header; callers must
+    never log it."""
+    import hashlib
+    import hmac
+    now = now or datetime.now(timezone.utc)
+    amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+    date_stamp = now.strftime("%Y%m%d")
+    headers = {"host": host,
+               "x-amz-content-sha256": payload_sha,
+               "x-amz-date": amz_date}
+    if creds[2]:
+        headers["x-amz-security-token"] = creds[2]
+    for name, value in (extra_headers or {}).items():
+        headers[name.lower()] = value
+    signed = ";".join(sorted(headers))
+    canonical_headers = "".join(
+        f"{name}:{' '.join(str(headers[name]).split())}\n"
+        for name in sorted(headers))
+    canonical_request = "\n".join(
+        [method, canonical_uri, "", canonical_headers,
+         signed, payload_sha])
+    scope = (f"{date_stamp}/{desc['region']}/s3/"
+             "aws4_request")
+    string_to_sign = "\n".join(
+        ["AWS4-HMAC-SHA256", amz_date, scope,
+         hashlib.sha256(
+             canonical_request.encode("utf-8")).hexdigest()])
+
+    def _sign(key_bytes, message):
+        return hmac.new(key_bytes, message.encode("utf-8"),
+                        hashlib.sha256).digest()
+
+    signing_key = _sign(
+        ("AWS4" + creds[1]).encode("utf-8"), date_stamp)
+    signing_key = _sign(signing_key, desc["region"])
+    signing_key = _sign(signing_key, "s3")
+    signing_key = _sign(signing_key, "aws4_request")
+    signature = hmac.new(
+        signing_key, string_to_sign.encode("utf-8"),
+        hashlib.sha256).hexdigest()
+    out = {name: value for name, value in headers.items()
+           if name != "host"}
+    out["Authorization"] = (
+        f"AWS4-HMAC-SHA256 Credential={creds[0]}/{scope}, "
+        f"SignedHeaders={signed}, Signature={signature}")
+    return out
+
+
+# Provider error bodies are UNTRUSTED INPUT. A hostile or
+# broken provider can reflect the access key, the session
+# token, or Authorization components back inside <Code>, and
+# that string used to land verbatim in the envelope and in
+# the transition_fail journal reason. Only allowlisted,
+# well-known S3 error codes are ever quoted; anything else
+# is dropped whole. As a second belt, every credential
+# value is redacted from any provider-influenced text before
+# it enters a message.
+_S3_KNOWN_ERROR_CODES = frozenset({
+    "AccessDenied", "AccountProblem", "AllAccessDisabled",
+    "AmbiguousGrantByEmailAddress",
+    "AuthorizationHeaderMalformed", "BadDigest",
+    "BucketAlreadyExists", "BucketAlreadyOwnedByYou",
+    "BucketNotEmpty", "CredentialsNotSupported",
+    "CrossLocationLoggingProhibited", "EntityTooLarge",
+    "EntityTooSmall", "ExpiredToken",
+    "IllegalVersioningConfigurationException",
+    "IncompleteBody", "IncorrectNumberOfFilesInPostRequest",
+    "InlineDataTooLarge", "InternalError",
+    "InvalidAccessKeyId", "InvalidAddressingHeader",
+    "InvalidArgument", "InvalidBucketName",
+    "InvalidBucketState", "InvalidClientTokenId",
+    "InvalidDigest", "InvalidEncryptionAlgorithmError",
+    "InvalidLocationConstraint", "InvalidObjectState",
+    "InvalidPart", "InvalidPartOrder", "InvalidPayer",
+    "InvalidPolicyDocument", "InvalidRange",
+    "InvalidRequest", "InvalidSecurity",
+    "InvalidStorageClass", "InvalidTargetBucketForLogging",
+    "InvalidToken", "InvalidURI", "KeyTooLongError",
+    "MalformedACLError", "MalformedPOSTRequest",
+    "MalformedXML", "MaxMessageLengthExceeded",
+    "MaxPostPreDataLengthExceededError", "MetadataTooLarge",
+    "MethodNotAllowed", "MissingAttachment",
+    "MissingContentLength", "MissingRequestBodyError",
+    "MissingSecurityElement", "MissingSecurityHeader",
+    "NoLoggingStatusForKey", "NoSuchBucket",
+    "NoSuchBucketPolicy", "NoSuchCORSConfiguration",
+    "NoSuchKey", "NoSuchLifecycleConfiguration",
+    "NoSuchUpload", "NoSuchVersion",
+    "NoSuchWebsiteConfiguration", "NotImplemented",
+    "NotSignedUp", "OperationAborted", "PermanentRedirect",
+    "PreconditionFailed", "Redirect", "RequestTimeout",
+    "RequestTimeTooSkewed", "RequestTorrentOfBucketError",
+    "SignatureDoesNotMatch", "SlowDown",
+    "TemporaryRedirect", "TokenRefreshRequired",
+    "TooManyBuckets", "UnexpectedContent",
+    "UnresolvableGrantByEmailAddress",
+    "UserKeyMustBeSpecified",
+})
+
+
+def _s3_redact(text, secrets):
+    """Replace every credential value in text with a
+    redaction marker. Applied to any provider-influenced
+    string before it can reach an envelope or the journal,
+    so a provider reflecting credentials back at us cannot
+    get them recorded."""
+    out = str(text)
+    for secret in secrets or ():
+        if secret:
+            out = out.replace(str(secret), "[redacted]")
+    return out
+
+
+def _s3_error_detail(exc, secrets=()):
+    """Provider error code from an S3 XML error body: only
+    an allowlisted known code is quoted, redacted; empty
+    string otherwise. The body itself is never quoted."""
+    try:
+        body = exc.read(4096)
+    except Exception:
+        return ""
+    try:
+        text = body.decode("utf-8", "replace")
+    except Exception:
+        return ""
+    import re
+    match = re.search(r"<Code>([^<]{1,80})</Code>", text)
+    if not match:
+        return ""
+    code = match.group(1).strip()
+    if code not in _S3_KNOWN_ERROR_CODES:
+        return ""
+    return f" ({_s3_redact(code, secrets)})"
+
+
+def _s3_open(desc, method, key, payload_sha, body=None,
+             body_len=None, extra_headers=None,
+             timeout=_S3_TIMEOUT):
+    """One signed S3 request. Returns the response object.
+    Raises ValueError (or _S3HttpError) naming bucket/key,
+    status, and provider code -- never credentials or the
+    Authorization header. Single attempt, bounded timeout."""
+    import http.client
+    import urllib.error
+    import urllib.request
+    creds = _s3_credentials()
+    if creds is None:
+        raise ValueError(
+            "remote S3 credentials missing from the "
+            "environment (AWS_ACCESS_KEY_ID / "
+            "AWS_SECRET_ACCESS_KEY); refusing to call the "
+            "remote destination unauthenticated")
+    url, host, canonical_uri = _s3_url(desc, key)
+    headers = _sigv4_headers(
+        desc, method, host, canonical_uri, payload_sha,
+        extra_headers, creds)
+    if body_len is not None:
+        headers["Content-Length"] = str(body_len)
+    # Every credential value, for redacting provider-
+    # influenced text: access key, secret, session token,
+    # the Authorization header, and the signature in it.
+    secrets = [creds[0], creds[1], creds[2],
+               headers.get("Authorization")]
+    auth = headers.get("Authorization") or ""
+    if "Signature=" in auth:
+        secrets.append(auth.rsplit("Signature=", 1)[1])
+
+    class _NoRedirect(urllib.request.HTTPRedirectHandler):
+        """Refuse every redirect. The default opener follows
+        301/302/303/307/308 and re-sends Authorization and
+        x-amz-security-token to the redirect origin (HEAD
+        even becomes GET): credentials would leave for an
+        origin nobody configured, a HEAD redirected to a 404
+        would fabricate a deletion absence proof, and a GET
+        read-back would hash foreign-origin bytes and attest
+        them as the journaled s3://bucket/key. Returning
+        None makes the 3xx surface as an HTTPError here,
+        named, with no second request ever sent."""
+        def redirect_request(self, req, fp, code, msg,
+                             headers, newurl):
+            return None
+
+    opener = urllib.request.build_opener(_NoRedirect)
+    try:
+        request = urllib.request.Request(
+            url, data=body, method=method, headers=headers)
+        return opener.open(request, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        detail = _s3_error_detail(exc, secrets)
+        if 300 <= exc.code < 400:
+            detail += (
+                "; redirect refused: signed requests are "
+                "never re-sent to another origin")
+        raise _S3HttpError(
+            _s3_redact(
+                f"remote S3 {method} "
+                f"s3://{desc['bucket']}/{key} "
+                f"failed: HTTP {exc.code}{detail}", secrets),
+            exc.code) from None
+    except (urllib.error.URLError, OSError,
+            http.client.HTTPException, UnicodeError) as exc:
+        # HTTPException covers InvalidURL and BadStatusLine
+        # (a garbage response); UnicodeError covers header
+        # encoding failures. Neither is an OSError, and both
+        # used to escape uncaught after consumption -- no
+        # envelope, no transition_fail, lease left hanging.
+        reason = getattr(exc, "reason", exc)
+        raise ValueError(
+            _s3_redact(
+                f"remote S3 {method} "
+                f"s3://{desc['bucket']}/{key} "
+                f"failed: {type(exc).__name__}: {reason}",
+                secrets)) from None
+
+
+def _s3_head(desc, key):
+    """True when the object exists, False only on a proven
+    404. Any other outcome raises ValueError: absence is
+    never assumed from an error."""
+    try:
+        response = _s3_open(
+            desc, "HEAD", key, _S3_EMPTY_SHA256,
+            timeout=_S3_HEAD_TIMEOUT)
+    except _S3HttpError as exc:
+        if exc.status == 404:
+            return False
+        raise
+    try:
+        response.close()
+    except Exception:
+        pass    # a 200 was received; close noise proves nil
+    return True
+
+
+def _s3_get_hash(desc, key, budget_seconds,
+                 expected_size=None):
+    """Stream the remote object back and hash it within the
+    streaming budget. Returns (sha256_or_None, completed,
+    size). Oversize against expected_size is a named
+    mismatch, not a silent truncation."""
+    import hashlib
+    import http.client
+    response = _s3_open(desc, "GET", key, _S3_EMPTY_SHA256)
+    digest = hashlib.sha256()
+    size = 0
+    started = time.monotonic()
+    try:
+        while True:
+            chunk = response.read(1 << 20)
+            if not chunk:
+                break
+            size += len(chunk)
+            if expected_size is not None \
+                    and size > expected_size:
+                raise ValueError(
+                    f"remote S3 object s3://{desc['bucket']}"
+                    f"/{key} is larger than the local archive "
+                    f"({size} > {expected_size} bytes); "
+                    "checksum verification failed")
+            digest.update(chunk)
+            if time.monotonic() - started > budget_seconds:
+                return None, False, size
+    except ValueError:
+        raise
+    except (OSError, http.client.HTTPException,
+            UnicodeError) as exc:
+        # A truncated or garbage body raises IncompleteRead /
+        # BadStatusLine (HTTPException, not OSError) here;
+        # it must become a named verification failure, never
+        # an uncaught traceback after consumption.
+        creds = _s3_credentials() or ()
+        raise ValueError(
+            _s3_redact(
+                f"remote S3 GET s3://{desc['bucket']}/{key} "
+                f"failed mid-stream: "
+                f"{type(exc).__name__}: {exc}",
+                creds)) from None
+    finally:
+        try:
+            response.close()
+        except Exception:
+            pass
+    # read(amt) reports a clean EOF even when the server
+    # promised more bytes than it sent, so truncation is
+    # detected against Content-Length explicitly: a body
+    # shorter (or longer) than promised is not the object
+    # the headers described, however well it hashes.
+    declared = response.headers.get("Content-Length") \
+        if getattr(response, "headers", None) else None
+    if declared is not None:
+        try:
+            declared_len = int(declared)
+        except (TypeError, ValueError):
+            declared_len = -1
+        if declared_len != size:
+            raise ValueError(
+                f"remote S3 GET s3://{desc['bucket']}/{key} "
+                f"failed: truncated response body ({size} "
+                f"of {declared} declared bytes); checksum "
+                "verification refused")
+    return digest.hexdigest(), True, size
+
+
+def _s3_remote_present(uri):
+    """Deletion-blocker absence proof for an s3://
+    remote_uri: True when the object exists OR its absence
+    cannot be proven (no credentials, invalid endpoint
+    configuration, any error -- including 403, which some
+    providers return for absent objects without list
+    permission). False only on a credentialed HEAD 404
+    against the currently configured endpoint; the endpoint
+    is environment configuration and is not journaled, so
+    the proof speaks for the endpoint configured now, which
+    the operator must keep pointing at the same store."""
+    rest = uri[len("s3://"):]
+    bucket, _sep, key = rest.partition("/")
+    if not bucket or not key:
+        return True
+    if _s3_credentials() is None:
+        return True
+    try:
+        desc = _s3_descriptor(bucket, "")
+    except CliBlocked:
+        return True
+    try:
+        return _s3_head(desc, key)
+    except ValueError:
+        return True
 
 def _remote_copy_present(lib, entity_id):
     """True when any remote_verify journaled for this entity
@@ -3190,7 +3903,12 @@ def _remote_copy_present(lib, entity_id):
             entities.add(envelope_entity)
         if entity_id not in entities:
             continue
-        remote_path = _remote_object_path(pay.get("remote_uri"))
+        uri = pay.get("remote_uri")
+        if isinstance(uri, str) and uri.startswith("s3://"):
+            if _s3_remote_present(uri):
+                return True
+            continue
+        remote_path = _remote_object_path(uri)
         if remote_path is None or os.path.exists(remote_path):
             return True
     return False
@@ -3415,10 +4133,15 @@ def _evaluate_delete_candidate(lib, state, entity_id, group_ids):
     }
 
 
-def _frozen_remote_target(lib):
-    """Resolve policy frozen_remote to a local target directory.
-    Raises CliBlocked naming the exact precondition that fails;
-    never guesses a destination."""
+def _frozen_remote_target(lib, require_credentials=True):
+    """Resolve policy frozen_remote to a target descriptor:
+    {"kind": "local", "dir": path} or {"kind": "s3", bucket,
+    prefix, region, endpoint, endpoint_explicit}. Raises
+    CliBlocked naming the exact precondition that fails;
+    never guesses a destination. For S3 targets the
+    credential presence precondition is enforced here too
+    (names only), so dry-run create and execute refuse
+    before consumption and no approval is burned."""
     try:
         remote = lib.policy().get("frozen_remote")
     except (OSError, ValueError):
@@ -3438,6 +4161,12 @@ def _frozen_remote_target(lib):
         raise CliBlocked(
             ["frozen_remote.target is null or not a string; "
              "Frozen transition blocked"])
+    if target.startswith("s3://"):
+        bucket, prefix = _s3_parse_target(target)
+        desc = _s3_descriptor(bucket, prefix)
+        if require_credentials:
+            _require_s3_credentials()
+        return desc
     if target.startswith("file://"):
         from urllib.parse import unquote, urlparse
         parsed = urlparse(target)
@@ -3445,15 +4174,16 @@ def _frozen_remote_target(lib):
             raise CliBlocked(
                 [f"frozen_remote.target {target!r}: file:// "
                  "host other than localhost is unsupported; "
-                 "only local-directory targets are implemented"])
+                 "network targets use s3://<bucket>/<prefix>"])
         path = unquote(parsed.path)
     elif "://" in target:
         scheme = target.split("://", 1)[0]
         raise CliBlocked(
             [f"frozen_remote.target scheme {scheme!r} is "
-             "unsupported; only local-directory targets (plain "
-             "absolute path or file:// URI) are implemented, "
-             "no network protocol is invented"])
+             "unsupported; implemented targets are a local "
+             "directory (plain absolute path or file:// URI) "
+             "and s3://<bucket>/<prefix>, no other network "
+             "protocol is invented"])
     else:
         path = target
     if not os.path.isabs(path):
@@ -3478,8 +4208,7 @@ def _frozen_remote_target(lib):
         raise CliBlocked(
             ["frozen_remote.target is inside the managed zone; "
              "that is not a remote destination"])
-    return path
-
+    return {"kind": "local", "dir": path}
 
 def _deletion_precondition(lib):
     try:
@@ -4870,9 +5599,12 @@ def _upload_frozen(lib, plan):
     a .<name>.tmp.* orphan in the target directory; it is never
     mistaken for the published object."""
     try:
-        target_dir = _frozen_remote_target(lib)
+        desc = _frozen_remote_target(lib)
     except CliBlocked as exc:
         raise ValueError("; ".join(exc.risks))
+    if desc["kind"] == "s3":
+        return _upload_frozen_s3(lib, plan, desc)
+    target_dir = desc["dir"]
     remote_name = os.path.basename(plan["final_path"])
     remote_path = os.path.join(target_dir, remote_name)
     if os.path.exists(remote_path):
@@ -4934,9 +5666,138 @@ def _upload_frozen(lib, plan):
             pass
         raise
     from urllib.parse import quote
-    return {"remote_path": remote_path,
+    return {"kind": "local", "remote_path": remote_path,
             "remote_uri": "file://" + quote(remote_path),
             "remote_sha256": remote_sha}
+
+
+def _upload_frozen_s3(lib, plan, desc):
+    """D1 for an S3 target, under the entity lease, no
+    journal writes. The object key is
+    <prefix>/<dry_run_id>-cold-to-frozen.tar.xz -- unique per
+    dry-run, which is what makes direct conditional
+    publication honest: HEAD first (existing object is a
+    named collision), then one PUT with If-None-Match: * and
+    the actual payload sha256 signed, then GET read-back
+    streamed and hashed against the local archive. There is
+    no temp key: the CLI never deletes remote objects, so a
+    temp object would be a permanent orphan on every Frozen
+    transition; instead a checksum mismatch leaves the final
+    object in place, named in the failure, unjournaled, and
+    never overwritten -- the operator removes it and retries
+    under a new dry-run with a new key. Residual race, named
+    honestly: a provider that ignores If-None-Match could
+    overwrite an object created between the HEAD and the
+    PUT; conforming S3 conditional writes refuse with 412.
+    Raises ValueError on any failure; nothing is appended."""
+    remote_name = os.path.basename(plan["final_path"])
+    key = (desc["prefix"] + "/" + remote_name
+           if desc["prefix"] else remote_name)
+    uri = f"s3://{desc['bucket']}/{key}"
+    local_sha, done = _streaming_hash(plan["temp_path"],
+                                      _hash_budget(lib))
+    if not done:
+        raise ValueError(
+            "local archive checksum verification inconclusive "
+            "(streaming budget); nothing uploaded")
+    size = os.path.getsize(plan["temp_path"])
+    if _s3_head(desc, key):
+        raise ValueError(
+            f"remote object already exists: {uri}; "
+            "refusing to overwrite a remote archive")
+    FP.hit("frozen.during_upload")
+    import http.client
+    try:
+        with open(plan["temp_path"], "rb") as body:
+            response = _s3_open(
+                desc, "PUT", key, local_sha, body=body,
+                body_len=size,
+                extra_headers={"If-None-Match": "*"})
+        try:
+            # Drain bounded, then check against the declared
+            # length: read(amt) alone reports a clean EOF on
+            # a truncated body, so the comparison is what
+            # detects it. A PUT success body is empty or a
+            # small XML document; anything larger is refused
+            # named rather than buffered.
+            declared = response.headers.get(
+                "Content-Length") if getattr(
+                    response, "headers", None) else None
+            total = 0
+            while total <= 65536:
+                chunk = response.read(
+                    min(8192, 65537 - total))
+                if not chunk:
+                    break
+                total += len(chunk)
+            if total > 65536:
+                raise ValueError(
+                    f"remote S3 PUT "
+                    f"s3://{desc['bucket']}/{key} failed: "
+                    "response body larger than 65536 bytes; "
+                    "refusing to buffer it")
+            if declared is not None:
+                try:
+                    declared_len = int(declared)
+                except (TypeError, ValueError):
+                    declared_len = -1
+                if declared_len != total:
+                    raise ValueError(
+                        f"remote S3 PUT "
+                        f"s3://{desc['bucket']}/{key} "
+                        f"failed: truncated response body "
+                        f"({total} of {declared} declared "
+                        "bytes)")
+        finally:
+            try:
+                response.close()
+            except Exception:
+                pass
+    except (OSError, http.client.HTTPException,
+            UnicodeError) as exc:
+        # A truncated/garbage PUT response body raises
+        # HTTPException on read, not OSError; name it as an
+        # upload failure so the lease closes with a
+        # transition_fail instead of a traceback.
+        creds = _s3_credentials() or ()
+        raise ValueError(
+            _s3_redact(
+                f"remote S3 PUT s3://{desc['bucket']}/{key} "
+                f"failed reading the response: "
+                f"{type(exc).__name__}: {exc}",
+                creds)) from None
+    except _S3HttpError as exc:
+        if exc.status == 412:
+            raise ValueError(
+                f"remote object already exists: {uri}; "
+                "conditional PUT refused to overwrite a "
+                "remote archive") from None
+        raise
+    FP.hit("frozen.after_upload_before_remote_verification")
+    remote_sha, done, remote_size = _s3_get_hash(
+        desc, key, _hash_budget(lib), expected_size=size)
+    if not done:
+        raise ValueError(
+            "remote checksum verification inconclusive "
+            f"(streaming budget); uploaded object left in "
+            f"place at {uri} (orphan, named, not deleted), "
+            "no remote_verify will be appended and the "
+            "source is untouched")
+    if remote_sha != local_sha or remote_size != size:
+        raise ValueError(
+            "remote checksum mismatch: uploaded bytes hash "
+            f"{remote_sha}, local archive hashes "
+            f"{local_sha}; object left in place at {uri} "
+            "(named, not deleted, never overwritten), no "
+            "remote_verify will be appended and the source "
+            "is untouched")
+    return {"kind": "s3", "remote_uri": uri,
+            "remote_sha256": remote_sha,
+            "bucket": desc["bucket"], "key": key,
+            "prefix": desc["prefix"],
+            "endpoint": desc["endpoint"],
+            "endpoint_explicit": desc["endpoint_explicit"],
+            "region": desc["region"]}
 
 
 def _frozen_commit_guard(lib, dry_run_id, final_path,
@@ -5025,26 +5886,75 @@ def _publish_frozen(lib, plan, doc, remote):
         # Destination identity: policy identity is already
         # revalidated, so the target cannot have changed; the
         # remote object itself is re-read and re-hashed now.
+        # For S3 the endpoint/region are environment
+        # configuration, so the descriptor resolved at D1 is
+        # compared field by field against a fresh resolution:
+        # an environment change mid-execution refuses here,
+        # under L1, before remote_verify. The GET read-back
+        # runs under the lock, bounded by the streaming
+        # budget and socket timeouts (mirrors the local
+        # re-hash under L1 reading).
         try:
-            target_dir = _frozen_remote_target(lib)
-            if os.path.dirname(remote["remote_path"]) \
-                    != target_dir:
+            desc = _frozen_remote_target(lib)
+        except CliBlocked as exc:
+            desc = None
+            problems.extend(exc.risks)
+        if remote.get("kind") == "s3":
+            if desc is not None and (
+                    desc["kind"] != "s3"
+                    or desc["bucket"] != remote["bucket"]
+                    or desc["prefix"] != remote["prefix"]
+                    or desc["endpoint"] != remote["endpoint"]
+                    or desc["endpoint_explicit"]
+                    != remote["endpoint_explicit"]
+                    or desc["region"] != remote["region"]):
+                problems.append(
+                    "remote destination identity changed since "
+                    "upload (endpoint, region, bucket, or "
+                    "prefix)")
+                desc = None
+            if desc is not None:
+                try:
+                    remote_sha, done, _size = _s3_get_hash(
+                        desc, remote["key"],
+                        _hash_budget(lib))
+                except ValueError as exc:
+                    problems.append(
+                        "remote object re-verification failed "
+                        f"at revalidation: {exc}")
+                    remote_sha, done = None, False
+                if done and remote_sha \
+                        != remote["remote_sha256"]:
+                    problems.append(
+                        "remote checksum changed since D1 "
+                        "verification")
+                elif not done and not any(
+                        "re-verification failed" in problem
+                        for problem in problems):
+                    problems.append(
+                        "remote checksum verification "
+                        "inconclusive at revalidation "
+                        "(streaming budget)")
+        else:
+            if desc is not None and (
+                    desc["kind"] != "local"
+                    or os.path.dirname(remote["remote_path"])
+                    != desc["dir"]):
                 problems.append(
                     "remote destination identity changed since "
                     "upload")
-        except CliBlocked as exc:
-            problems.extend(exc.risks)
-        remote_sha, done = _streaming_hash(
-            remote["remote_path"], _hash_budget(lib)) \
-            if os.path.isfile(remote["remote_path"]) \
-            else (None, False)
-        if not done:
-            problems.append(
-                "remote object missing or checksum verification "
-                "inconclusive at revalidation")
-        elif remote_sha != remote["remote_sha256"]:
-            problems.append(
-                "remote checksum changed since D1 verification")
+            remote_sha, done = _streaming_hash(
+                remote["remote_path"], _hash_budget(lib)) \
+                if os.path.isfile(remote["remote_path"]) \
+                else (None, False)
+            if not done:
+                problems.append(
+                    "remote object missing or checksum "
+                    "verification inconclusive at revalidation")
+            elif remote_sha != remote["remote_sha256"]:
+                problems.append(
+                    "remote checksum changed since D1 "
+                    "verification")
         temp_sha, done = _streaming_hash(plan["temp_path"],
                                          _hash_budget(lib))
         if not done or temp_sha != remote["remote_sha256"]:
@@ -5055,9 +5965,10 @@ def _publish_frozen(lib, plan, doc, remote):
             return fail(
                 "revalidation",
                 "; ".join(problems)
-                + f"; uploaded remote object left in place at "
-                  f"{remote['remote_path']} (orphan, named, "
-                  "not deleted)")
+                + "; uploaded remote object left in place at "
+                + (remote.get("remote_path")
+                   or remote["remote_uri"])
+                + " (orphan, named, not deleted)")
         # G3: frozen_transition gate at the D2 point.
         require_capability("frozen_transition")
         FP.hit("frozen.after_remote_verification_before_remote_verify_event")
