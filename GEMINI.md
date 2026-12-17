@@ -1,3 +1,3 @@
 # Artifact Lorekeeper
 
-Read and follow `SKILL.md` as the sole normative specification. This file is only a discovery bridge for Gemini-compatible agents. If `SKILL.md` cannot be read in full, report `blocked`.
+The core `SKILL.md` plus the `references/*.md` it routes to are the normative Artifact Lorekeeper specification: load the core first, then load the reference for the task at hand. This file is only a discovery bridge for Gemini-compatible agents. If the core or a required reference cannot be read in full, report `blocked`.
