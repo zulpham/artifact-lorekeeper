@@ -64,9 +64,17 @@ def validate_spec(root: Path, r: Report):
     p=root/"SKILL.md"
     r.check(p.is_file(),"critical","SPEC001","SKILL.md missing",p)
     if not p.is_file(): return
-    raw=p.read_bytes(); text=raw.decode("utf-8", "replace")
+    raw=p.read_bytes(); core=raw.decode("utf-8", "replace")
     r.check(raw.startswith(b"---\n") or raw.startswith(b"---\r\n"),"critical","SPEC002","frontmatter must start at byte zero",p)
-    r.check(text.count("---")>=2,"critical","SPEC003","frontmatter closing delimiter missing",p)
+    r.check(core.count("---")>=2,"critical","SPEC003","frontmatter closing delimiter missing",p)
+    # D18 split: the normative specification is the SKILL.md core plus the
+    # one-level references it routes to. Content checks scan both; the
+    # safety constraints and routing table must live in the core itself.
+    refs=sorted((root/"references").glob("*.md"))
+    text=core+"\n"+"\n".join(q.read_text(encoding="utf-8",errors="replace") for q in refs)
+    r.check("## Safety constraints (non-negotiable)" in core,"critical","SPEC004","safety constraints must stay in the SKILL.md core",p)
+    for target in sorted(set(re.findall(r"`(references/[\w.-]+\.md)`",core))):
+        r.check((root/target).is_file(),"critical","SPEC005",f"routing target missing: {target}",root/target)
     for t in LEGACY_EVENT_TYPES:
         r.check(f"`{t}`" in text,"high","SPEC010",f"canonical event type absent from specification: {t}",p)
     r.check(REGISTRY["journal_schema_version"] == 2 and EVENT_TYPES == LEGACY_EVENT_TYPES + ("writer_migration",),"high","SPEC011","event registry must state the current journal generation and its event profile",REGISTRY_PATH)
